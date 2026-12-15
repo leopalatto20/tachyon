@@ -1,0 +1,19 @@
+# Architectural fitness functions for Clippy.
+#
+# Production code denies `.unwrap()`, `.expect()`, and `panic!()` via
+# `[workspace.lints.clippy]` in the root `Cargo.toml`, while tests remain
+# ergonomic via the flags below.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Return `std::process::ExitCode` from `main()` instead of abruptly terminating without running destructors." },
+    { path = "std::env::set_var", reason = "Mutating process environment is racy under parallel tests; pass configuration explicitly." },
+    { path = "std::env::remove_var", reason = "Mutating process environment is racy under parallel tests; pass configuration explicitly." },
+]
+
+disallowed-types = [
+    { path = "std::sync::Once", reason = "Prefer `std::sync::OnceLock` or `std::sync::LazyLock`." },
+    { path = "std::collections::LinkedList", reason = "Prefer `Vec` or `VecDeque`." },
+]
