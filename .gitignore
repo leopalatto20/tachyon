@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.log
+.DS_Store
+.env
+.env.backup
+.env.production
+Thumbs.db
+crates/tachyon-server/node_modules
+crates/tachyon-server/public/build
+crates/tachyon-server/public/hot
+crates/tachyon-server/storage/app/*.sqlite*
+crates/tachyon-server/storage/framework/sessions/
