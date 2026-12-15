@@ -16,7 +16,10 @@ pub fn configure() -> ApplicationBuilder {
             ("BROADCAST_CONNECTION", "discard"),
             ("CACHE_STORE", "memory"),
             ("DB_CONNECTION", "sqlite"),
-            ("DATABASE_URL", "sqlite://storage/app/testing.sqlite?mode=rwc"),
+            (
+                "DATABASE_URL",
+                "sqlite://storage/app/testing.sqlite?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=5000",
+            ),
             ("FEATURE_STORE", "memory"),
             ("INERTIA_SSR", "false"),
             ("MAIL_MAILER", "log"),
