@@ -1,6 +1,7 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
+use crate::actions;
 use crate::http::middleware::{HandleInertiaRequests, example_middleware};
 use crate::models::User;
 use crate::routes;
@@ -27,6 +28,7 @@ pub fn configure() -> ApplicationBuilder {
                     .append(example_middleware);
             });
         })
+        .booted(|_| async { actions::bootstrap_local_node_if_ready().await })
 }
 
 pub fn create() -> Application {
