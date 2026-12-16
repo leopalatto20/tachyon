@@ -1,11 +1,14 @@
+use laravel::crypt::Encrypter;
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 
 use crate::actions;
+use crate::config::github::GitHubConfig;
 use crate::console::Serve;
 use crate::http::middleware::{HandleInertiaRequests, tailscale_auth};
 use crate::models::User;
 use crate::routes;
+use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -13,6 +16,27 @@ pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
+        .with_services(|app| {
+            app.instance(LiveWebhookSecret::new());
+            app.singleton(async |app| {
+                let github_config = app.config().section::<GitHubConfig>();
+                let client = GitHubClient::new(
+                    &github_config.normalized_api_base_url(),
+                    github_config.max_rate_limit_retries,
+                    github_config.max_retry_after_duration(),
+                )
+                .map_err(|err| laravel::Error::msg(err.to_string()))?;
+                let live_secret = (*app.resolve::<LiveWebhookSecret>().await?).clone();
+                let encrypter = Encrypter::from_config(&app.config().app).ok();
+
+                Ok(GitHubCredentialBroker::new(
+                    client,
+                    encrypter,
+                    live_secret,
+                    github_config.refresh_ahead_duration(),
+                ))
+            });
+        })
         .with_commands(|commands, _| {
             commands.add::<Serve>();
         })
@@ -37,7 +61,11 @@ pub fn configure() -> ApplicationBuilder {
                     api.prepend(tailscale_auth);
                 });
         })
-        .booted(|_| async { actions::bootstrap_local_node_if_ready().await })
+        .booted(|app| async move {
+            actions::bootstrap_local_node_if_ready().await?;
+            let live_secret = app.resolve::<LiveWebhookSecret>().await?;
+            actions::reload_live_webhook_secret_if_ready(&live_secret).await
+        })
 }
 
 pub fn create() -> Application {

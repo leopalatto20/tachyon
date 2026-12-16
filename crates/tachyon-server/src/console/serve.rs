@@ -57,7 +57,7 @@ impl Serve {
             container,
         };
         let addrs = listeners.local_addrs()?;
-        let routers = build_surface_routers(app);
+        let routers = build_surface_routers(app).await;
         let shutdown_grace = Some(*app.config().server.shutdown_timeout);
 
         console.info(format!(

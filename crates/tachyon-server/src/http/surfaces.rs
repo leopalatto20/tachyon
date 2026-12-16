@@ -18,6 +18,7 @@ use crate::http::middleware::{
     CacheJobClaims, CacheJobTokenState, CacheJobTokenVerifier, GitHubHmacState, cache_job_token_middleware,
     github_hmac_middleware,
 };
+use crate::services::github::LiveWebhookSecret;
 
 /// Standard Docker bridge gateway address preferred for Container Ingress when `TACHYON_CACHE_BIND` is unset.
 pub const DOCKER_BRIDGE_IP: Ipv4Addr = Ipv4Addr::new(172, 17, 0, 1);
@@ -97,14 +98,16 @@ pub fn cache_job_token_verifier(app: &Application) -> CacheJobTokenVerifier {
 
 /// Build the three isolated surface routers from a configured `Application`.
 #[must_use]
-pub fn build_surface_routers(app: &Application) -> SurfaceRouters {
+pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
     let surfaces = app.config().section::<SurfacesConfig>();
 
-    let hmac_state = GitHubHmacState::new(
+    let mut hmac_state = GitHubHmacState::new(
         app.encrypter().ok().cloned(),
         surfaces.github_webhook_secret_encrypted.clone(),
         surfaces.webhook_max_body_bytes,
     );
+    let live_secret = app.resolve::<LiveWebhookSecret>().await;
+    hmac_state = hmac_state.with_live_secret((*live_secret).clone());
 
     let webhook = build_webhook_router(hmac_state, surfaces.webhook_max_body_bytes);
     let container = build_container_router(cache_job_token_verifier(app));

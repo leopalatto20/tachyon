@@ -12,6 +12,9 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
 
+use crate::services::github::LiveWebhookSecret;
+use crate::support::{AAD_GITHUB_WEBHOOK_SECRET, SecretString, decrypt_envelope};
+
 /// GitHub HMAC-SHA256 signature header.
 pub const GITHUB_SIGNATURE_256_HEADER: &str = "x-hub-signature-256";
 
@@ -21,6 +24,7 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone)]
 pub struct GitHubHmacState {
     encrypter: Option<Arc<Encrypter>>,
+    live_secret: Option<LiveWebhookSecret>,
     encrypted_secret: Option<String>,
     max_body_bytes: usize,
 }
@@ -30,15 +34,39 @@ impl GitHubHmacState {
     pub fn new(encrypter: Option<Encrypter>, encrypted_secret: Option<String>, max_body_bytes: usize) -> Self {
         Self {
             encrypter: encrypter.map(Arc::new),
+            live_secret: None,
             encrypted_secret,
             max_body_bytes,
         }
     }
 
-    fn decrypt_secret(&self) -> Result<String, GitHubHmacError> {
+    /// Attach a hot-reloadable live webhook secret resolver backed by the paired `github_apps` record.
+    #[must_use]
+    pub fn with_live_secret(mut self, live_secret: LiveWebhookSecret) -> Self {
+        self.live_secret = Some(live_secret);
+        self
+    }
+
+    fn decrypt_secret(&self) -> Result<SecretString, GitHubHmacError> {
         let Some(encrypter) = self.encrypter.as_deref() else {
             return Err(GitHubHmacError::SecretUnavailable);
         };
+
+        // Prefer the live paired GitHub App webhook secret (envelope-encrypted) over static env config.
+        if let Some(live_envelope) = self
+            .live_secret
+            .as_ref()
+            .and_then(LiveWebhookSecret::current_envelope)
+            .filter(|value| !value.trim().is_empty())
+        {
+            let secret = decrypt_envelope(encrypter, AAD_GITHUB_WEBHOOK_SECRET, &live_envelope)
+                .map_err(|_| GitHubHmacError::SecretUnavailable)?;
+            if secret.is_empty() {
+                return Err(GitHubHmacError::SecretUnavailable);
+            }
+            return Ok(secret);
+        }
+
         let Some(ciphertext) = self
             .encrypted_secret
             .as_deref()
@@ -55,7 +83,7 @@ impl GitHubHmacState {
             return Err(GitHubHmacError::SecretUnavailable);
         }
 
-        Ok(secret)
+        Ok(SecretString::new(secret))
     }
 }
 
