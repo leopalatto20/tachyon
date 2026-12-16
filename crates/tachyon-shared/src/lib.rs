@@ -4,7 +4,13 @@
 //! no web framework, database, or async runtime dependencies.
 
 mod error;
+mod github;
 mod health;
 
 pub use error::{ApiErrorCode, ApiErrorResponse};
+pub use github::{
+    GithubAppConfiguredVia, GithubAppManifest, GithubAppSetupRequest, GithubAppStatusResponse,
+    GithubManifestCallbackRequest, GithubManifestHookAttributes, GithubManifestStartRequest,
+    GithubManifestStartResponse,
+};
 pub use health::{HealthResponse, HealthStatus};

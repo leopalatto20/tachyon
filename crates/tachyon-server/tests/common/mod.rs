@@ -20,6 +20,9 @@ pub struct TestAppOptions {
     pub webhook_max_body_bytes: usize,
     pub cache_token_secret: Option<String>,
     pub cors_allowed_origins: String,
+    pub github_api_base_url: Option<String>,
+    pub tailscale_funnel_host: Option<String>,
+    pub database_url: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -32,12 +35,16 @@ impl Default for TestAppOptions {
             webhook_max_body_bytes: DEFAULT_WEBHOOK_MAX_BODY_BYTES,
             cache_token_secret: Some("test-cache-job-token-secret".to_owned()),
             cors_allowed_origins: "https://tachyon.tailnet.ts.net".to_owned(),
+            github_api_base_url: None,
+            tailscale_funnel_host: None,
+            database_url: None,
         }
     }
 }
 
 /// Parallel-safe black-box HTTP test server binding all three trust-zone listeners on ephemeral ports.
 pub struct TestApp {
+    pub app: laravel::Application,
     pub addrs: SurfaceAddresses,
     pub control_plane_url: String,
     pub webhook_url: String,
@@ -110,7 +117,7 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         (None, None) => String::new(),
     };
 
-    let envs = vec![
+    let mut envs = vec![
         ("APP_KEY", app_key),
         ("TACHYON_TAILSCALE_ALLOWED_LOGINS", options.tailscale_allowed_logins),
         (
@@ -133,6 +140,16 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         ("TACHYON_CORS_ALLOWED_ORIGINS", options.cors_allowed_origins),
     ];
 
+    if let Some(api_base_url) = options.github_api_base_url {
+        envs.push(("TACHYON_GITHUB_API_BASE_URL", api_base_url));
+    }
+    if let Some(funnel_host) = options.tailscale_funnel_host {
+        envs.push(("TACHYON_TAILSCALE_FUNNEL_HOST", funnel_host));
+    }
+    if let Some(database_url) = options.database_url {
+        envs.push(("DATABASE_URL", database_url));
+    }
+
     let application = app::testing::configure().with_envs(envs).create();
     application
         .boot()
@@ -147,7 +164,7 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         .expect("failed to read bound ephemeral surface addresses");
 
     let cache_tokens = cache_job_token_verifier(&application);
-    let routers = build_surface_routers(&application);
+    let routers = build_surface_routers(&application).await;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let server_handle = tokio::spawn(async move {
@@ -158,6 +175,7 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
     });
 
     TestApp {
+        app: application,
         addrs,
         control_plane_url: format!("http://{}", addrs.control_plane),
         webhook_url: format!("http://{}", addrs.webhook),
