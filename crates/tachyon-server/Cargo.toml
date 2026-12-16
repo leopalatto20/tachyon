@@ -21,6 +21,8 @@ hmac.workspace = true
 http.workspace = true
 laravel-rust.workspace = true
 mimalloc.workspace = true
+reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,7 +31,8 @@ tachyon-shared.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-reqwest.workspace = true
 tower.workspace = true
