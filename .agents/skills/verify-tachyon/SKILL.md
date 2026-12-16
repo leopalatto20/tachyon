@@ -7,8 +7,8 @@ description: "Live end-to-end verification skill for Tachyon — drives the thre
 
 Tachyon runs two workspace binaries (`tachyon-server` and `tachyon`) over four user-facing surfaces:
 
-1. **Control Plane** (`127.0.0.1:<control_port>`, default `8000`) — Tailscale-IAP-protected JSON API (`/api/v1/health`, `/api/v1/version`), Laravel health (`/up`), and Inertia/React UI (`/`).
-2. **Webhook Ingress** (`127.0.0.1:<webhook_port>`, default `8001`) — GitHub HMAC-SHA256 webhook endpoint (`POST /webhooks/github` only; all other routes return `404`).
+1. **Control Plane** (`127.0.0.1:<control_port>`, default `8000`) — Tailscale-IAP-protected JSON API (`/api/v1/health`, `/api/v1/version`, `/api/v1/github/*`, `/api/v1/repos`), Laravel health (`/up`), and Inertia/React UI (`/`).
+2. **Webhook Ingress** (`127.0.0.1:<webhook_port>`, default `8001`) — GitHub HMAC-SHA256 webhook endpoint (`POST /webhooks/github` only; all other routes return `404`) that projects `workflow_job` and installation events into SQLite.
 3. **Container Ingress** (`127.0.0.1:<cache_port>` during verification; prefers `172.17.0.1` in production, default `8002`) — `CacheJobToken`-protected job-container endpoint (`GET /v1/cache/health` only; all other routes return `404`).
 4. **CLI (`tachyon`)** — `tachyon version [--json]` and `tachyon health --url <url> [--json]`.
 5. **SQLite persistence & bootstrap** — Forward-only migrations (`tachyon-server migrate`) and idempotent startup reconciliation of `runner_nodes` and `runner_slots`.
@@ -39,6 +39,7 @@ Common launch flags for specific journeys:
 - `--local-slots 3` — sets `TACHYON_LOCAL_SLOTS` (default: `2`).
 - `--webhook-max-bytes 128` — overrides `TACHYON_WEBHOOK_MAX_BODY_BYTES` (default: `1048576`) to test `413` body caps cleanly.
 - `--no-webhook-secret` — leaves `TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED` empty to prove fail-closed `503`.
+- `--github-api-url <url>` — sets `TACHYON_GITHUB_API_BASE_URL`, typically to the loopback [`scripts/mock-github`](scripts/mock-github) server for repository sync journeys.
 
 **Ready signal:** `control-tachyon launch` does not return until all three conditions hold:
 1. `server.log` contains `Tachyon surfaces running: control_plane=..., webhook=..., container=...`.
@@ -75,10 +76,11 @@ Use `.agents/skills/verify-tachyon/scripts/control-tachyon` with `TACHYON_VERIFY
   ```
 - **Webhook Ingress HTTP (signed):**
   ```sh
-  BODY='{"action":"queued","workflow_job":{"id":42}}'
+  BODY='{"zen":"Design for failure."}'
   SIG="$(.agents/skills/verify-tachyon/scripts/control-tachyon sign-webhook "$BODY")"
   .agents/skills/verify-tachyon/scripts/control-tachyon http webhook POST /webhooks/github \
     -H "Content-Type: application/json" \
+    -H "X-GitHub-Event: ping" \
     -H "X-Hub-Signature-256: $SIG" \
     --data-raw "$BODY"
   ```
@@ -129,9 +131,10 @@ Tear down every instance you launched, including after failed runs:
 | Helper | Purpose | Invocation |
 | --- | --- | --- |
 | [`scripts/control-tachyon`](scripts/control-tachyon) | Lifecycle, health check, HTTP/CLI/DB driving, webhook HMAC signing, and `CacheJobToken` minting | `.agents/skills/verify-tachyon/scripts/control-tachyon <launch\|doctor\|env\|http\|sign-webhook\|mint-cache-token\|cli\|db\|cleanup>` |
+| [`scripts/mock-github`](scripts/mock-github) | Loopback GitHub REST mock (installation tokens, `ETag`-revalidated installation and repository listings) driven by an editable JSON fixture; logs each request to `<fixture>.log` | `.agents/skills/verify-tachyon/scripts/mock-github <init-fixture <file>\|serve --fixture <file> --port-file <file>>` |
 
 Subcommand quick reference:
-- `launch [--run-id <id>] [--allowed-logins <csv>] [--dev-bypass] [--local-slots <n>] [--webhook-max-bytes <n>] [--no-webhook-secret] [--no-cache-secret]`
+- `launch [--run-id <id>] [--allowed-logins <csv>] [--dev-bypass] [--local-slots <n>] [--webhook-max-bytes <n>] [--no-webhook-secret] [--no-cache-secret] [--github-api-url <url>]`
 - `doctor [--run-id <id>]`
 - `env [--run-id <id>]`
 - `http [--run-id <id>] <control|webhook|container> <METHOD> <PATH> [curl args...]`

@@ -20,6 +20,7 @@ Commands:
     --webhook-max-bytes <n>              Set TACHYON_WEBHOOK_MAX_BODY_BYTES (default: 1048576)
     --no-webhook-secret                  Leave TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED empty
     --no-cache-secret                    Leave TACHYON_CACHE_TOKEN_SECRET empty (still falls back to APP_KEY unless --no-app-key)
+    --github-api-url <url>               Set TACHYON_GITHUB_API_BASE_URL (e.g. a local mock-github server)
 
   doctor [--run-id <id>]               Read-only health check for the launched instance
   env [--run-id <id>]                  Print URLs, PID, DB path, and evidence directory
@@ -95,6 +96,7 @@ cmd_launch() {
     local webhook_max_bytes="1048576"
     local no_webhook_secret="false"
     local no_cache_secret="false"
+    local github_api_url="https://api.github.com"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -105,6 +107,7 @@ cmd_launch() {
             --webhook-max-bytes) webhook_max_bytes="$2"; shift 2 ;;
             --no-webhook-secret) no_webhook_secret="true"; shift ;;
             --no-cache-secret) no_cache_secret="true"; shift ;;
+            --github-api-url) github_api_url="$2"; shift 2 ;;
             *) printf 'ERROR: unknown launch option: %s\n' "$1" >&2; exit 2 ;;
         esac
     done
@@ -207,6 +210,7 @@ PY
             TACHYON_TAILSCALE_DEV_LOGIN="dev@local" \
             TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED="${encrypted_webhook_secret}" \
             TACHYON_CACHE_TOKEN_SECRET="${cache_token_secret}" \
+            TACHYON_GITHUB_API_BASE_URL="${github_api_url}" \
             "${SERVER_BIN}" migrate -n >"${migrate_log}" 2>&1
     ) || {
         printf 'ERROR: tachyon-server migrate failed:\n' >&2
@@ -238,6 +242,7 @@ PY
             TACHYON_TAILSCALE_DEV_LOGIN="dev@local" \
             TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED="${encrypted_webhook_secret}" \
             TACHYON_CACHE_TOKEN_SECRET="${cache_token_secret}" \
+            TACHYON_GITHUB_API_BASE_URL="${github_api_url}" \
             "${SERVER_BIN}" serve \
                 --host 127.0.0.1 \
                 --port "${control_port}" \

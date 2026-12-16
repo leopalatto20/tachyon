@@ -12,7 +12,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Driving conventions
 
-- Start every recipe from the baseline state unless its preconditions specify launch flags (such as `--dev-bypass`, `--local-slots`, `--webhook-max-bytes`, or `--no-webhook-secret`).
+- Start every recipe from the baseline state unless its preconditions specify launch flags (such as `--dev-bypass`, `--local-slots`, `--webhook-max-bytes`, `--no-webhook-secret`, or `--github-api-url`).
 - Prefer stable route paths, HTTP status codes, JSON DTO fields, CLI flags, and SQLite column names over fragile log formatting.
 - Treat every command as literal. Keep quoted headers and flags unchanged.
 - Run HTTP actions through `.agents/skills/verify-tachyon/scripts/control-tachyon http <surface> <METHOD> <PATH>`.
@@ -44,7 +44,8 @@ Keep implementation details out of the map. Name only user paths, stable handles
 ## Features
 
 - [Control Plane auth and health](./control-plane-auth-and-health.md) covers Tailscale IAP fail-closed auth, allowlist normalization, loopback dev bypass, JSON API health/version endpoints, and the Inertia UI root.
-- [Webhook Ingress](./webhook-ingress.md) covers `POST /webhooks/github` HMAC-SHA256 verification, body-size caps, fail-closed secret handling, and surface isolation.
+- [Webhook Ingress](./webhook-ingress.md) covers `POST /webhooks/github` HMAC-SHA256 verification, body-size caps, fail-closed secret handling, surface isolation, `workflow_job` admission control and monotonic projection with `RunJobWorkflow` enqueueing, and installation lifecycle soft-suspension.
+- [Repository management](./repository-management.md) covers `/api/v1/repos` list, `?available=true` level-based GitHub sync with `ETag` revalidation, registration, RFC 7396 merge-patch with write-only `extra_env`, pause/resume, and guarded removal.
 - [Container Ingress](./container-ingress.md) covers `GET /v1/cache/health` `CacheJobToken` bearer auth, challenge headers, expiry/tamper rejection, and surface isolation.
 - [CLI health and version](./cli-health-and-version.md) covers `tachyon version` and `tachyon health` text/JSON outputs and error handling.
 - [Database and local node bootstrap](./database-and-local-node-bootstrap.md) covers fresh SQLite WAL migrations, startup local runner node detection, and idempotent slot reconciliation.

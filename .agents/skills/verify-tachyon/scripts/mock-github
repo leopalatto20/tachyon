@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Loopback mock of the GitHub REST endpoints Tachyon's repository sync uses.
+
+Serves `POST /app/installations/{id}/access_tokens`, `GET /app/installations`, and
+`GET /installation/repositories` with ETag / If-None-Match revalidation. State lives in a JSON
+fixture file that is re-read on every request, so edit it to simulate renames or removed installs.
+
+Usage:
+  mock-github serve --fixture <file.json> --port-file <file>   # prints nothing; writes chosen port
+  mock-github init-fixture <file.json>                         # writes a default fixture
+
+Every request is appended to `<fixture>.log` as `METHOD PATH STATUS` for proof capture.
+"""
+
+import hashlib
+import json
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DEFAULT_FIXTURE = {
+    "installations": [
+        {
+            "id": 1001,
+            "account": {"id": 10010, "login": "acme-org", "type": "Organization"},
+            "app_slug": "tachyon-verify",
+            "access_tokens_url": None,
+            "permissions": {"actions": "write", "administration": "write"},
+            "suspended_at": None,
+        }
+    ],
+    "repositories": {
+        "1001": [
+            {"id": 501, "name": "tachyon", "full_name": "acme-org/tachyon",
+             "owner": {"login": "acme-org"}, "private": True, "default_branch": "main"},
+            {"id": 502, "name": "runner-images", "full_name": "acme-org/runner-images",
+             "owner": {"login": "acme-org"}, "private": False, "default_branch": "main"},
+        ]
+    },
+}
+
+
+def make_handler(fixture_path):
+    log_path = fixture_path + ".log"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _fixture(self):
+            with open(fixture_path, encoding="utf-8") as fh:
+                return json.load(fh)
+
+        def _send(self, status, body=None, etag=None):
+            with open(log_path, "a", encoding="utf-8") as fh:
+                inm = self.headers.get("If-None-Match") or "-"
+                fh.write(f"{self.command} {self.path} {status} if-none-match={inm}\n")
+            self.send_response(status)
+            if etag:
+                self.send_header("ETag", etag)
+            payload = b"" if body is None else json.dumps(body).encode("utf-8")
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _conditional(self, body):
+            etag = '"' + hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() + '"'
+            if self.headers.get("If-None-Match") == etag:
+                self._send(304)
+            else:
+                self._send(200, body, etag)
+
+        def do_POST(self):
+            match = re.fullmatch(r"/app/installations/(\d+)/access_tokens", self.path.split("?")[0])
+            if not match:
+                return self._send(404, {"message": "Not Found"})
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            expires = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._send(201, {
+                "token": f"ghs_mock_{match.group(1)}_{int(time.time() * 1000)}",
+                "expires_at": expires,
+                "permissions": {"actions": "write"},
+                "repository_selection": "selected",
+            })
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            fixture = self._fixture()
+            if path == "/app/installations":
+                return self._conditional(fixture.get("installations", []))
+            if path == "/installation/repositories":
+                auth = self.headers.get("Authorization", "")
+                match = re.match(r"Bearer ghs_mock_(\d+)_", auth)
+                if not match:
+                    return self._send(401, {"message": "Bad credentials"})
+                repos = fixture.get("repositories", {}).get(match.group(1), [])
+                return self._conditional({"total_count": len(repos), "repositories": repos})
+            return self._send(404, {"message": "Not Found"})
+
+    return Handler
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "init-fixture":
+        with open(argv[1], "w", encoding="utf-8") as fh:
+            json.dump(DEFAULT_FIXTURE, fh, indent=2)
+        return 0
+
+    if len(argv) >= 1 and argv[0] == "serve":
+        args = dict(zip(argv[1::2], argv[2::2]))
+        fixture = args["--fixture"]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fixture))
+        with open(args["--port-file"], "w", encoding="utf-8") as fh:
+            fh.write(str(server.server_address[1]))
+        server.serve_forever()
+        return 0
+
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
