@@ -48,3 +48,4 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Container Ingress](./container-ingress.md) covers `GET /v1/cache/health` `CacheJobToken` bearer auth, challenge headers, expiry/tamper rejection, and surface isolation.
 - [CLI health and version](./cli-health-and-version.md) covers `tachyon version` and `tachyon health` text/JSON outputs and error handling.
 - [Database and local node bootstrap](./database-and-local-node-bootstrap.md) covers fresh SQLite WAL migrations, startup local runner node detection, and idempotent slot reconciliation.
+- [GitHub App pairing and live webhook reload](./github-app-pairing.md) covers `GET /api/v1/github/status`, manual envelope-encrypted import (`POST /api/v1/github/setup`), Manifest CSRF state initiation (`POST /api/v1/github/manifest`), and live Webhook Ingress HMAC reload without restarting.
