@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use http::StatusCode;
-use laravel::db::Json;
+use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use serde_json::{Map, Value};
 use tachyon_shared::{
@@ -134,6 +134,7 @@ pub async fn sync_available_repositories(
         .collect();
 
     let mut available = Vec::new();
+    let mut listed_installations = HashSet::new();
     for installation in active {
         let repositories = match broker
             .current_installation_repositories(installation.github_installation_id)
@@ -146,6 +147,7 @@ pub async fn sync_available_repositories(
             }
             Err(error) => return Err(error.into()),
         };
+        listed_installations.insert(installation.id);
 
         for summary in repositories {
             let local = match registered.remove(&summary.id) {
@@ -158,6 +160,15 @@ pub async fn sync_available_repositories(
                 local.as_ref(),
             ));
         }
+    }
+
+    let unreachable: Vec<i64> = registered
+        .into_values()
+        .filter(|repository| repository.enabled && listed_installations.contains(&repository.github_installation_id))
+        .map(|repository| repository.id)
+        .collect();
+    if !unreachable.is_empty() {
+        update!(Repository::query().filter(Repository::id.is_in(unreachable)) { enabled: false }).await?;
     }
 
     available.sort_by_key(|repository| repository.full_name.to_lowercase());
@@ -232,7 +243,14 @@ pub async fn register_repository(
         labels_json: Json(labels),
         extra_env_enc: (!extra_env.is_empty()).then_some(extra_env),
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        if db::is_unique_violation(&error) {
+            RepositoryError::Conflict("repository is already registered".to_owned())
+        } else {
+            error.into()
+        }
+    })?;
 
     Ok(repository_response(&repository, installation.github_installation_id))
 }
@@ -326,19 +344,30 @@ pub async fn set_repository_enabled(id: i64, enabled: bool) -> Result<Repository
 /// the repository's finished job history and cache entries; pause instead to keep them.
 pub async fn remove_repository(id: i64) -> Result<(), RepositoryError> {
     let repository = find_repository(id).await?;
+    let repository_id = repository.id;
 
-    let active_jobs = WorkflowJob::query()
-        .filter(WorkflowJob::repository_id.eq(repository.id))
-        .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
-        .count()
-        .await?;
+    // Taking the write lock before counting keeps a concurrent webhook from admitting a job between the check and the delete...
+    let active_jobs = db::transaction(async |_| {
+        db::query!("UPDATE repositories SET updated_at = updated_at WHERE id = {repository_id}")
+            .update()
+            .await?;
+        let active_jobs = WorkflowJob::query()
+            .filter(WorkflowJob::repository_id.eq(repository_id))
+            .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
+            .count()
+            .await?;
+        if active_jobs == 0 {
+            repository.delete().await?;
+        }
+        Ok(active_jobs)
+    })
+    .await?;
+
     if active_jobs > 0 {
         return Err(RepositoryError::Conflict(format!(
             "repository has {active_jobs} queued or in-progress job(s); pause it and wait for them to finish before removing"
         )));
     }
-
-    repository.delete().await?;
     Ok(())
 }
 

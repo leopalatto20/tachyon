@@ -273,14 +273,26 @@ impl GitHubCredentialBroker {
                 listings.installations = etag.map(|etag| (etag, data.clone()));
                 Ok(data)
             }
-            ConditionalResponse::NotModified => Ok(self
-                .listings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .installations
-                .as_ref()
-                .map(|(_, data)| data.clone())
-                .unwrap_or_default()),
+            ConditionalResponse::NotModified => {
+                let snapshot = self
+                    .listings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .installations
+                    .as_ref()
+                    .filter(|(etag, _)| Some(etag) == cached_etag.as_ref())
+                    .map(|(_, data)| data.clone());
+                match snapshot {
+                    Some(data) => Ok(data),
+                    // The snapshot was invalidated mid-request; an empty list would read as "every installation removed"...
+                    None => match self.list_installations(None).await? {
+                        ConditionalResponse::Modified { data, .. } => Ok(data),
+                        ConditionalResponse::NotModified => Err(GitHubError::InvalidResponse(
+                            "unconditional installation listing returned 304".to_owned(),
+                        )),
+                    },
+                }
+            }
         }
     }
 
@@ -313,14 +325,25 @@ impl GitHubCredentialBroker {
                 }
                 Ok(data)
             }
-            ConditionalResponse::NotModified => Ok(self
-                .listings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .repositories
-                .get(&installation_id)
-                .map(|(_, data)| data.clone())
-                .unwrap_or_default()),
+            ConditionalResponse::NotModified => {
+                let snapshot = self
+                    .listings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .repositories
+                    .get(&installation_id)
+                    .filter(|(etag, _)| Some(etag) == cached_etag.as_ref())
+                    .map(|(_, data)| data.clone());
+                match snapshot {
+                    Some(data) => Ok(data),
+                    None => match self.list_installation_repositories(installation_id, None).await? {
+                        ConditionalResponse::Modified { data, .. } => Ok(data),
+                        ConditionalResponse::NotModified => Err(GitHubError::InvalidResponse(
+                            "unconditional repository listing returned 304".to_owned(),
+                        )),
+                    },
+                }
+            }
         }
     }
 

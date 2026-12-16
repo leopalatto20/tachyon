@@ -19,6 +19,9 @@ impl JobCancellationRegistry {
     }
 
     /// Return the job's token, registering a fresh one if none exists yet.
+    ///
+    /// A cancellation that arrives before registration is not remembered, so executors must
+    /// re-read the job's status after calling this and stop if it is already terminal.
     #[must_use]
     pub fn token(&self, workflow_job_id: i64) -> CancellationToken {
         self.tokens

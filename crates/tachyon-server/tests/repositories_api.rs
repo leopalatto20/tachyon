@@ -193,6 +193,18 @@ async fn available_sync_reconciles_installations_with_etag_revalidation() {
     assert_eq!(refreshed.full_name, "acme-org/runner-images-v2");
     assert_eq!(refreshed.name, "runner-images-v2");
 
+    // A registered repo no longer reachable through its installation is disabled on the next sync.
+    mock.state
+        .set_repositories(1001, vec![repository_json(501, "acme-org", "tachyon", true)]);
+    let (status, body) = call(&server, Method::GET, "/api/v1/repos?available=true", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let remaining: Vec<AvailableRepositoryResponse> = serde_json::from_str(&body).unwrap();
+    assert!(remaining.iter().all(|repo| repo.github_repo_id != 502));
+    let (_, body) = call(&server, Method::GET, "/api/v1/repos", None).await;
+    let registered: Vec<RepositoryResponse> = serde_json::from_str(&body).unwrap();
+    let dropped = registered.iter().find(|repo| repo.github_repo_id == 502).unwrap();
+    assert!(!dropped.enabled, "repo removed from the installation must be disabled");
+
     server.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_file(&db_path);
 }
