@@ -8,6 +8,7 @@ use crate::console::Serve;
 use crate::http::middleware::{HandleInertiaRequests, tailscale_auth};
 use crate::models::User;
 use crate::routes;
+use crate::services::JobCancellationRegistry;
 use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -18,6 +19,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_schema(laravel::db::schema!("database/schema"))
         .with_services(|app| {
             app.instance(LiveWebhookSecret::new());
+            app.instance(JobCancellationRegistry::new());
             app.singleton(async |app| {
                 let github_config = app.config().section::<GitHubConfig>();
                 let client = GitHubClient::new(

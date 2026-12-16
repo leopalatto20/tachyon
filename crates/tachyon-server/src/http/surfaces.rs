@@ -3,22 +3,30 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use axum::extract::DefaultBodyLimit;
-use axum::response::IntoResponse;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use laravel::Application;
 use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::actions::github_webhooks::ingest_github_webhook;
 use crate::config::surfaces::SurfacesConfig;
 use crate::http::middleware::{
     CacheJobClaims, CacheJobTokenState, CacheJobTokenVerifier, GitHubHmacState, cache_job_token_middleware,
     github_hmac_middleware,
 };
-use crate::services::github::LiveWebhookSecret;
+use crate::services::JobCancellationRegistry;
+use crate::services::github::{GitHubCredentialBroker, LiveWebhookSecret};
+
+/// GitHub event-type header naming the webhook delivery's payload schema.
+pub const GITHUB_EVENT_HEADER: &str = "x-github-event";
+/// GitHub per-delivery GUID header (logged for redelivery correlation).
+pub const GITHUB_DELIVERY_HEADER: &str = "x-github-delivery";
 
 /// Standard Docker bridge gateway address preferred for Container Ingress when `TACHYON_CACHE_BIND` is unset.
 pub const DOCKER_BRIDGE_IP: Ipv4Addr = Ipv4Addr::new(172, 17, 0, 1);
@@ -109,7 +117,12 @@ pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
     let live_secret = app.resolve::<LiveWebhookSecret>().await;
     hmac_state = hmac_state.with_live_secret((*live_secret).clone());
 
-    let webhook = build_webhook_router(hmac_state, surfaces.webhook_max_body_bytes);
+    let webhook_state = WebhookState {
+        app: app.clone(),
+        broker: (*app.resolve::<GitHubCredentialBroker>().await).clone(),
+        cancellations: (*app.resolve::<JobCancellationRegistry>().await).clone(),
+    };
+    let webhook = build_webhook_router(webhook_state, hmac_state, surfaces.webhook_max_body_bytes);
     let container = build_container_router(cache_job_token_verifier(app));
     let control_plane = app.clone().into_router();
 
@@ -120,10 +133,19 @@ pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
     }
 }
 
+/// Services the Webhook Ingress handler needs; it never calls the GitHub REST API (fast-ACK).
+#[derive(Clone)]
+pub struct WebhookState {
+    pub app: Application,
+    pub broker: GitHubCredentialBroker,
+    pub cancellations: JobCancellationRegistry,
+}
+
 /// Build the isolated Webhook Ingress router (`POST /webhooks/github` only; all other methods/paths return `404`).
-pub fn build_webhook_router(hmac_state: GitHubHmacState, max_body_bytes: usize) -> Router {
+pub fn build_webhook_router(state: WebhookState, hmac_state: GitHubHmacState, max_body_bytes: usize) -> Router {
     Router::new()
         .route("/webhooks/github", post(github_webhook_handler))
+        .with_state(state)
         .route_layer(axum::middleware::from_fn_with_state(hmac_state, github_hmac_middleware))
         .route_layer(DefaultBodyLimit::max(max_body_bytes))
         .method_not_allowed_fallback(surface_not_found)
@@ -287,8 +309,30 @@ async fn serve_one(
     result
 }
 
-async fn github_webhook_handler() -> impl IntoResponse {
-    (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "accepted" })))
+async fn github_webhook_handler(State(state): State<WebhookState>, headers: HeaderMap, body: Bytes) -> Response {
+    let event = header_str(&headers, GITHUB_EVENT_HEADER);
+    let delivery = header_str(&headers, GITHUB_DELIVERY_HEADER).unwrap_or("-");
+
+    let result = state
+        .app
+        .scope(async || ingest_github_webhook(event, &body, &state.broker, &state.cancellations).await)
+        .await;
+
+    match result {
+        Ok(ack) => {
+            tracing::info!(delivery, event = %ack.event, action = ?ack.action, status = ?ack.status, reason = ?ack.reason, "processed GitHub webhook");
+            (StatusCode::OK, Json(ack)).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(delivery, event = ?event, error = %error, "failed to process GitHub webhook");
+            let (status, payload) = error.status_and_payload();
+            (status, Json(payload)).into_response()
+        }
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
 }
 
 async fn cache_health_handler(Extension(claims): Extension<CacheJobClaims>) -> impl IntoResponse {
