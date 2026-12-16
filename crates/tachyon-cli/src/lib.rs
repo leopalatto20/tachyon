@@ -20,9 +20,9 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Probe a running Tachyon server's `/api/health` endpoint.
+    /// Probe a running Tachyon server's `/api/v1/health` endpoint.
     Health {
-        /// Base URL of the Tachyon server (e.g. `http://127.0.0.1:8000`).
+        /// Base URL of the Tachyon Control Plane (Tailscale Serve URL, or loopback URL when dev bypass is enabled).
         #[arg(long, default_value = "http://127.0.0.1:8000")]
         url: String,
         /// Output machine-readable JSON.
@@ -112,5 +112,5 @@ fn build_health_url(base_url: &str) -> Result<String, CliError> {
             reason: "expected an http:// or https:// URL".to_owned(),
         });
     }
-    Ok(format!("{trimmed}/api/health"))
+    Ok(format!("{trimmed}/api/v1/health"))
 }
