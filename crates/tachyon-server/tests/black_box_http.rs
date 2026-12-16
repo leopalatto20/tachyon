@@ -208,11 +208,23 @@ async fn webhook_ingress_verifies_hmac_caps_oversized_bodies_and_fails_closed() 
         .client
         .post(server.webhook_url("/webhooks/github"))
         .header(GITHUB_SIGNATURE_256_HEADER, &valid_sig)
+        .header("x-github-event", "ping")
         .body(body.as_slice())
         .send()
         .await
         .expect("request failed");
-    assert_eq!(ok.status(), StatusCode::ACCEPTED);
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // A verified delivery without an event type is rejected as malformed.
+    let untyped = server
+        .client
+        .post(server.webhook_url("/webhooks/github"))
+        .header(GITHUB_SIGNATURE_256_HEADER, &valid_sig)
+        .body(body.as_slice())
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(untyped.status(), StatusCode::BAD_REQUEST);
 
     // Missing signature fails closed with 401.
     let missing = server

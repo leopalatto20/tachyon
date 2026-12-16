@@ -31,49 +31,7 @@ use tachyon_shared::{
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use crate::common::TestAppOptions;
-
-const TEST_RSA_PKCS1_PEM: &str = "\
------BEGIN RSA PRIVATE KEY-----
-MIIEowIBAAKCAQEAouDZjUPwfJW40abjnBXmdkFusDP4Lcmkkb+t1cv4jyOlD1XS
-R70govcS62tOFWt4e/KiXikuKmAHiZOiqXpk31v2ErHxm7+OLeP2E3kd6Z87MkNU
-vUotttye1Wg5vvTsR1OvtoLAMdPwufqb7R2JIs5t/wjgYqbNj1tQ0ZPa/DM92XKD
-jnaOOEeQIpa7rpgpjd7mgPmTEi0/wnTLDC8/KpMDyP8flindta40pmOxeOGHDaM9
-lakf/DI3Yq7zDkAxzkgjyhFW9AZiwhYhxMtsDhdKyYIC8H1T8kPJ78JJXjzJMndY
-lzNvnZ99F5xsjeYbeTYKrtE5KIxbFbTEj/Qx8QIDAQABAoIBAAIo4xmZbgXo4lN9
-WAVI0Q5+XZ5eggrxYopANWjhVIFpYpXqeGhVHKqshgazHIzyKN3T4M1I1IDhVxg+
-6eg/ZDkF+iRTUbXT+2mmXSvy7i+b2egXtnbwFd0X3c9Mm39ptfxYIrtTzoKaodWF
-ei3Rt3DLte+syXTla1JcTp0Izd2MNvdxulsVa5yGi2OViZxShHel8k34KquhBVCs
-dOOgPzQrwF23eK135Heq/jQ2jrDlGphKejv3c5aN/AEQumEc03zCPPK+HX2LJSJg
-7QFy/9TxLh+2S0d3T+lrdjyerQ1c14HtCq3fdnxJsBcfsYRvW0AQzEgtDr8tM++K
-EP6UsAECgYEA2gbWCMRNqkqdGyhVx9osClMdCLBJcrgOTvcSFAEwJw3yjBgdCkCg
-wQo2e4wAhTVupmW2f1UzW2nj1YPHdUB9oWO61tB3893M7lOcNRgs7ec/OuL+zsze
-f8+1h+a9ByGgGaMiL5FjOHP+9lFK7pUxmqQ9fVsuybJHwmkt+i3mUQECgYEAvz8c
-ZClg89otR93+nKwGjMTMfFSGsfC/gmmmArqIbIlYImqGDfyyFEGS3PuGjVhs12hF
-jhpBdjVXWZuFjlkKj/MHWQ8V7jwKHtiC8ZJmJJz4vgkmtFtrKfCo31KxsP3lMYsL
-7FytDbLbCexiY7cMYl1aQQkAujgfvUd7JO0x8PECgYEA2XAX5YZhLoRbSspfQoGD
-ioh5XEDz/0Uwf/BIR0soCssOKkmiLKdnqx3UWEK4AiHXyHuIFlWScoiYgEh8k6NN
-p7cejz45YyzBRK5+CzWhGWKW3NOl6/jFrhIoqPCldIdEdE0NuwL0QUjt7hoE8Qw5
-/E/wQyS89MqoZmsfP3KnUAECgYApEqnLTSO4W2QcKi4zgbKKav2rug+Pia/nlz8D
-GQKRpNGb2prdyCaKuSaMdSyJkLMXdBp0EWl7tKsE4KTHVJIzJjOuydGg754Qz9kX
-fqSXOmsljRuV4ohaYogyJjVpWK3vfPhbk+/KoF3wfKcI2Vg8i+YFT6SrWcBfS0nE
-PXjbUQKBgGob56LR8X3o5zpz0ufrHv/GoyteKA5B72rtm4HeANKj3CKPeNn904Em
-L9WkQxv0Y6i+gleYvNQ/IFVHI9QaPOLN49fctAgOYRy5+ozmgyf15scw1tyC7piz
-Sfnivp3MQPX4zFz/1Tz9WNzRSTAWcwTmBStSZxqeKJlHRyaLZ39I
------END RSA PRIVATE KEY-----";
-
-fn unique_sqlite_url(label: &str) -> (String, std::path::PathBuf) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("tachyon-test-{label}-{}-{nanos}.sqlite", std::process::id()));
-    let url = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=5000",
-        path.display()
-    );
-    (url, path)
-}
+use crate::common::{TEST_RSA_PKCS1_PEM, TestAppOptions, unique_sqlite_url};
 
 #[derive(Default)]
 struct MockGitHubState {
@@ -483,11 +441,12 @@ async fn manual_setup_envelope_encrypts_credentials_redacts_status_and_hot_reloa
         .client
         .post(server.webhook_url("/webhooks/github"))
         .header(GITHUB_SIGNATURE_256_HEADER, &sig_before)
+        .header("x-github-event", "ping")
         .body(payload.to_vec())
         .send()
         .await
         .expect("post-pairing webhook");
-    assert_eq!(post_hook.status(), StatusCode::ACCEPTED);
+    assert_eq!(post_hook.status(), StatusCode::OK);
 
     // Wrong signature is rejected with 401.
     let wrong_sig = sign_github_payload(b"wrong-secret", payload).expect("sign");
@@ -614,11 +573,12 @@ async fn manifest_flow_enforces_csrf_state_populates_funnel_webhook_is_idempoten
         .client
         .post(server.webhook_url("/webhooks/github"))
         .header(GITHUB_SIGNATURE_256_HEADER, &sig)
+        .header("x-github-event", "ping")
         .body(body.to_vec())
         .send()
         .await
         .expect("webhook");
-    assert_eq!(hook.status(), StatusCode::ACCEPTED);
+    assert_eq!(hook.status(), StatusCode::OK);
 
     server.shutdown().await.expect("shutdown");
     mock_handle.abort();
