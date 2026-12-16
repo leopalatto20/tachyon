@@ -23,6 +23,17 @@ Run this before finishing any change:
 
 (Or `just verify` if `just` is installed.) It runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, and `cargo test --workspace`.
 
+## Live End-to-End Verification
+
+For any change that affects runtime or user-facing behavior (HTTP surfaces, routes, middleware, auth, CLI subcommands, migrations, startup bootstrap, or server config), **proactively load and run `.agents/skills/verify-tachyon/SKILL.md` before finishing—do not wait for the user to ask**:
+
+1. Launch an isolated instance (`control-tachyon launch`) and verify health (`control-tachyon doctor`).
+2. Drive every affected feature recipe listed in `.agents/skills/verify-tachyon/features/README.md` against the live instance and capture proof artifacts.
+3. Run `control-tachyon cleanup` and confirm the proof artifacts survived teardown.
+4. When adding or changing a user-facing surface, update the matching feature file in `.agents/skills/verify-tachyon/features/` (or run `.agents/skills/maintain-verification-skill/SKILL.md` for a full audit).
+
+Pure documentation, comment, or formatting-only edits may skip the live pass and run `./scripts/verify.sh` alone.
+
 ## Non-Negotiable Rules
 
 1. **Strict DAG:** `tachyon-server -> tachyon-shared <- tachyon-cli`. Never introduce `tachyon-cli -> tachyon-server` or pull web/DB/async crates into `tachyon-shared`.
@@ -33,3 +44,4 @@ Run this before finishing any change:
    - `tachyon-server`: parallel-safe ephemeral-port HTTP tests via `tests/common/mod.rs` (`spawn_app()`) plus native `#[laravel::test]` feature tests.
    - `tachyon-cli`: black-box binary tests via `assert_cmd` in `crates/tachyon-cli/tests/`.
    - `tachyon-shared`: pure unit tests for DTO serialization and invariants.
+6. **Proactive live verification:** Passing `./scripts/verify.sh` alone is not enough for runtime or user-facing changes. Always run `.agents/skills/verify-tachyon/SKILL.md` on affected features without waiting to be prompted, and cite the live evidence (or any concrete unmet precondition) in your final response.

@@ -1,0 +1,622 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+SERVER_BIN="${REPO_ROOT}/target/debug/tachyon-server"
+CLI_BIN="${REPO_ROOT}/target/debug/tachyon"
+SERVER_CWD="${REPO_ROOT}/crates/tachyon-server"
+
+usage() {
+    cat <<'EOF'
+Usage: control-tachyon <command> [options]
+
+Commands:
+  launch [options]                     Start an isolated 3-surface tachyon-server instance
+    --run-id <id>                        Run identifier (default: $TACHYON_VERIFY_RUN_ID or timestamp-pid)
+    --allowed-logins <csv>               Tailscale allowlist (default: alice@example.com)
+    --dev-bypass                         Enable TACHYON_TAILSCALE_DEV_BYPASS=true
+    --local-slots <n>                    Set TACHYON_LOCAL_SLOTS (default: 2)
+    --webhook-max-bytes <n>              Set TACHYON_WEBHOOK_MAX_BODY_BYTES (default: 1048576)
+    --no-webhook-secret                  Leave TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED empty
+    --no-cache-secret                    Leave TACHYON_CACHE_TOKEN_SECRET empty (still falls back to APP_KEY unless --no-app-key)
+
+  doctor [--run-id <id>]               Read-only health check for the launched instance
+  env [--run-id <id>]                  Print URLs, PID, DB path, and evidence directory
+  http [--run-id <id>] <control|webhook|container> <METHOD> <PATH> [curl args...]
+                                       Send an HTTP request to one of the three surfaces
+  sign-webhook [--run-id <id>] [--secret <override>] <payload|@file>
+                                       Compute X-Hub-Signature-256 (sha256=<hex>)
+  mint-cache-token [--run-id <id>] <job_id> [--ttl <secs>] [--expired] [--secret <override>]
+                                       Mint a CacheJobToken bearer token
+  cli [--run-id <id>] -- <args...>     Run the workspace tachyon CLI binary
+  db [--run-id <id>] <sql>             Run a read-only sqlite3 query against the run DB
+  cleanup [--run-id <id>]              Stop the launched PID and remove scratch run state (keeps evidence)
+EOF
+}
+
+resolve_run_id() {
+    local explicit="${1:-}"
+    if [[ -n "${explicit}" ]]; then
+        printf '%s' "${explicit}"
+    elif [[ -n "${TACHYON_VERIFY_RUN_ID:-}" ]]; then
+        printf '%s' "${TACHYON_VERIFY_RUN_ID}"
+    else
+        printf 'ERROR: --run-id <id> or TACHYON_VERIFY_RUN_ID is required\n' >&2
+        exit 2
+    fi
+}
+
+load_state() {
+    local run_id="$1"
+    local state_file="/tmp/tachyon-verify-run-${run_id}/state.env"
+    if [[ ! -f "${state_file}" ]]; then
+        printf 'ERROR: no active run state at %s\n' "${state_file}" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "${state_file}"
+}
+
+ensure_binaries() {
+    if [[ ! -x "${SERVER_BIN}" || ! -x "${CLI_BIN}" ]]; then
+        printf 'ERROR: workspace binaries missing. Run `cargo build --workspace` first.\n' >&2
+        exit 1
+    fi
+}
+
+file_mtime() {
+    local path="$1"
+    python3 -c 'import os, sys; print(int(os.path.getmtime(sys.argv[1])))' "${path}"
+}
+
+stop_pid() {
+    local pid="$1"
+    if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    fi
+    kill -TERM "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    kill -KILL "${pid}" 2>/dev/null || true
+}
+
+cmd_launch() {
+    ensure_binaries
+
+    local run_id="${TACHYON_VERIFY_RUN_ID:-}"
+    local allowed_logins="alice@example.com"
+    local dev_bypass="false"
+    local local_slots="2"
+    local webhook_max_bytes="1048576"
+    local no_webhook_secret="false"
+    local no_cache_secret="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            --allowed-logins) allowed_logins="$2"; shift 2 ;;
+            --dev-bypass) dev_bypass="true"; shift ;;
+            --local-slots) local_slots="$2"; shift 2 ;;
+            --webhook-max-bytes) webhook_max_bytes="$2"; shift 2 ;;
+            --no-webhook-secret) no_webhook_secret="true"; shift ;;
+            --no-cache-secret) no_cache_secret="true"; shift ;;
+            *) printf 'ERROR: unknown launch option: %s\n' "$1" >&2; exit 2 ;;
+        esac
+    done
+
+    if [[ -z "${run_id}" ]]; then
+        run_id="$(date +%Y%m%d-%H%M%S)-$$"
+    fi
+
+    local run_dir="/tmp/tachyon-verify-run-${run_id}"
+    local evidence_dir="/tmp/tachyon-verify-evidence-${run_id}"
+    if [[ -f "${run_dir}/state.env" ]]; then
+        printf 'ERROR: run %s already exists at %s; run cleanup first or use a new --run-id\n' "${run_id}" "${run_dir}" >&2
+        exit 1
+    fi
+
+    mkdir -p "${run_dir}" "${evidence_dir}"
+
+    local ports
+    ports="$(python3 - <<'PY'
+import socket
+socks = []
+ports = []
+for _ in range(3):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(str(s.getsockname()[1]))
+    socks.append(s)
+for s in socks:
+    s.close()
+print(" ".join(ports))
+PY
+)"
+    local control_port webhook_port container_port
+    read -r control_port webhook_port container_port <<<"${ports}"
+
+    local raw_key_hex app_key webhook_secret encrypted_webhook_secret cache_token_secret
+    raw_key_hex="$(openssl rand -hex 32)"
+    app_key="$(python3 -c 'import base64, sys; print("base64:" + base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "${raw_key_hex}")"
+
+    if [[ "${no_webhook_secret}" == "true" ]]; then
+        webhook_secret=""
+        encrypted_webhook_secret=""
+    else
+        webhook_secret="verify-webhook-secret-${run_id}"
+        encrypted_webhook_secret="$(python3 - "${raw_key_hex}" "${webhook_secret}" <<'PY'
+import base64, hashlib, hmac, json, os, subprocess, sys
+
+key = bytes.fromhex(sys.argv[1])
+plaintext = sys.argv[2].encode("utf-8")
+iv = os.urandom(16)
+
+proc = subprocess.run(
+    ["openssl", "enc", "-aes-256-cbc", "-K", key.hex(), "-iv", iv.hex()],
+    input=plaintext,
+    capture_output=True,
+    check=True,
+)
+iv_b64 = base64.b64encode(iv).decode("ascii")
+val_b64 = base64.b64encode(proc.stdout).decode("ascii")
+mac = hmac.new(key, (iv_b64 + val_b64).encode("ascii"), hashlib.sha256).hexdigest()
+payload = json.dumps({"iv": iv_b64, "value": val_b64, "mac": mac, "tag": ""}, separators=(",", ":")).encode("utf-8")
+print(base64.b64encode(payload).decode("ascii"))
+PY
+)"
+    fi
+
+    if [[ "${no_cache_secret}" == "true" ]]; then
+        cache_token_secret=""
+    else
+        cache_token_secret="verify-cache-token-secret-${run_id}"
+    fi
+
+    local db_path="${run_dir}/tachyon.sqlite"
+    local db_url="sqlite://${db_path}?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=5000"
+    local server_log="${run_dir}/server.log"
+    local migrate_log="${run_dir}/migrate.log"
+    local bin_mtime
+    bin_mtime="$(file_mtime "${SERVER_BIN}")"
+
+    (
+        cd "${SERVER_CWD}"
+        env \
+            APP_ENV=local \
+            APP_KEY="${app_key}" \
+            APP_DEBUG=true \
+            APP_URL="http://127.0.0.1:${control_port}" \
+            DB_CONNECTION=sqlite \
+            DATABASE_URL="${db_url}" \
+            TACHYON_LOCAL_NODE_KEY="local" \
+            TACHYON_LOCAL_SLOTS="${local_slots}" \
+            TACHYON_CONTROL_PLANE_HOST="127.0.0.1" \
+            PORT="${control_port}" \
+            TACHYON_WEBHOOK_PORT="${webhook_port}" \
+            TACHYON_WEBHOOK_MAX_BODY_BYTES="${webhook_max_bytes}" \
+            TACHYON_CACHE_BIND="127.0.0.1" \
+            TACHYON_CACHE_PORT="${container_port}" \
+            TACHYON_CORS_ALLOWED_ORIGINS="http://127.0.0.1:${control_port}" \
+            TACHYON_TAILSCALE_ALLOWED_LOGINS="${allowed_logins}" \
+            TACHYON_TAILSCALE_DEV_BYPASS="${dev_bypass}" \
+            TACHYON_TAILSCALE_DEV_LOGIN="dev@local" \
+            TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED="${encrypted_webhook_secret}" \
+            TACHYON_CACHE_TOKEN_SECRET="${cache_token_secret}" \
+            "${SERVER_BIN}" migrate -n >"${migrate_log}" 2>&1
+    ) || {
+        printf 'ERROR: tachyon-server migrate failed:\n' >&2
+        cat "${migrate_log}" >&2
+        rm -rf "${run_dir}"
+        exit 1
+    }
+
+    (
+        cd "${SERVER_CWD}"
+        nohup env \
+            APP_ENV=local \
+            APP_KEY="${app_key}" \
+            APP_DEBUG=true \
+            APP_URL="http://127.0.0.1:${control_port}" \
+            DB_CONNECTION=sqlite \
+            DATABASE_URL="${db_url}" \
+            TACHYON_LOCAL_NODE_KEY="local" \
+            TACHYON_LOCAL_SLOTS="${local_slots}" \
+            TACHYON_CONTROL_PLANE_HOST="127.0.0.1" \
+            PORT="${control_port}" \
+            TACHYON_WEBHOOK_PORT="${webhook_port}" \
+            TACHYON_WEBHOOK_MAX_BODY_BYTES="${webhook_max_bytes}" \
+            TACHYON_CACHE_BIND="127.0.0.1" \
+            TACHYON_CACHE_PORT="${container_port}" \
+            TACHYON_CORS_ALLOWED_ORIGINS="http://127.0.0.1:${control_port}" \
+            TACHYON_TAILSCALE_ALLOWED_LOGINS="${allowed_logins}" \
+            TACHYON_TAILSCALE_DEV_BYPASS="${dev_bypass}" \
+            TACHYON_TAILSCALE_DEV_LOGIN="dev@local" \
+            TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED="${encrypted_webhook_secret}" \
+            TACHYON_CACHE_TOKEN_SECRET="${cache_token_secret}" \
+            "${SERVER_BIN}" serve \
+                --host 127.0.0.1 \
+                --port "${control_port}" \
+                --webhook-port "${webhook_port}" \
+                --cache-bind 127.0.0.1 \
+                --cache-port "${container_port}" \
+            >"${server_log}" 2>&1 </dev/null &
+        echo "$!" >"${run_dir}/server.pid"
+    )
+
+    local pid
+    pid="$(cat "${run_dir}/server.pid")"
+
+    local first_login=""
+    first_login="$(printf '%s' "${allowed_logins}" | cut -d',' -f1 | tr -d '[:space:]')"
+
+    cat >"${run_dir}/state.env" <<EOF
+RUN_ID='${run_id}'
+RUN_DIR='${run_dir}'
+EVIDENCE_DIR='${evidence_dir}'
+PID='${pid}'
+SERVER_BIN='${SERVER_BIN}'
+SERVER_BIN_MTIME='${bin_mtime}'
+CONTROL_PORT='${control_port}'
+WEBHOOK_PORT='${webhook_port}'
+CONTAINER_PORT='${container_port}'
+CONTROL_PLANE_URL='http://127.0.0.1:${control_port}'
+WEBHOOK_URL='http://127.0.0.1:${webhook_port}'
+CONTAINER_URL='http://127.0.0.1:${container_port}'
+DB_PATH='${db_path}'
+SERVER_LOG='${server_log}'
+ALLOWED_LOGINS='${allowed_logins}'
+PRIMARY_LOGIN='${first_login}'
+DEV_BYPASS='${dev_bypass}'
+LOCAL_SLOTS='${local_slots}'
+APP_KEY='${app_key}'
+WEBHOOK_SECRET='${webhook_secret}'
+CACHE_TOKEN_SECRET='${cache_token_secret}'
+EOF
+
+    local ready="false"
+    for _ in $(seq 1 100); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            printf 'ERROR: tachyon-server exited early during startup:\n' >&2
+            cat "${server_log}" >&2
+            rm -rf "${run_dir}"
+            exit 1
+        fi
+        if grep -q "Tachyon surfaces running:" "${server_log}" 2>/dev/null; then
+            local health_args=(-fsS)
+            if [[ -n "${first_login}" ]]; then
+                health_args+=(-H "Tailscale-User-Login: ${first_login}")
+            fi
+            if curl "${health_args[@]}" "http://127.0.0.1:${control_port}/api/v1/health" >/dev/null 2>&1; then
+                local node_count
+                node_count="$(sqlite3 -readonly "${db_path}" "SELECT COUNT(*) FROM runner_nodes WHERE is_local = 1;" 2>/dev/null || echo 0)"
+                if [[ "${node_count}" -ge 1 ]]; then
+                    ready="true"
+                    break
+                fi
+            fi
+        fi
+        sleep 0.1
+    done
+
+    if [[ "${ready}" != "true" ]]; then
+        printf 'ERROR: tachyon-server did not become ready within 10s:\n' >&2
+        cat "${server_log}" >&2
+        stop_pid "${pid}"
+        rm -rf "${run_dir}"
+        exit 1
+    fi
+
+    printf 'RUN_ID=%s\n' "${run_id}"
+    printf 'PID=%s\n' "${pid}"
+    printf 'CONTROL_PLANE_URL=http://127.0.0.1:%s\n' "${control_port}"
+    printf 'WEBHOOK_URL=http://127.0.0.1:%s\n' "${webhook_port}"
+    printf 'CONTAINER_URL=http://127.0.0.1:%s\n' "${container_port}"
+    printf 'DB_PATH=%s\n' "${db_path}"
+    printf 'EVIDENCE_DIR=%s\n' "${evidence_dir}"
+}
+
+cmd_doctor() {
+    local run_id=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            *) printf 'ERROR: unknown doctor option: %s\n' "$1" >&2; exit 2 ;;
+        esac
+    done
+    run_id="$(resolve_run_id "${run_id}")"
+    load_state "${run_id}"
+
+    local failures=0
+
+    if kill -0 "${PID}" 2>/dev/null; then
+        printf 'ok   process alive (pid=%s)\n' "${PID}"
+    else
+        printf 'FAIL process not running (pid=%s)\n' "${PID}" >&2
+        failures=$((failures + 1))
+    fi
+
+    if [[ -x "${SERVER_BIN}" ]]; then
+        local current_mtime
+        current_mtime="$(file_mtime "${SERVER_BIN}")"
+        if [[ "${current_mtime}" == "${SERVER_BIN_MTIME}" ]]; then
+            printf 'ok   binary matches launched build (mtime=%s)\n' "${current_mtime}"
+        else
+            printf 'FAIL binary rebuilt since launch (launched=%s current=%s); relaunch required\n' "${SERVER_BIN_MTIME}" "${current_mtime}" >&2
+            failures=$((failures + 1))
+        fi
+    else
+        printf 'FAIL server binary missing at %s\n' "${SERVER_BIN}" >&2
+        failures=$((failures + 1))
+    fi
+
+    if command -v lsof >/dev/null 2>&1; then
+        for port in "${CONTROL_PORT}" "${WEBHOOK_PORT}" "${CONTAINER_PORT}"; do
+            if lsof -nP -a -p "${PID}" -iTCP:"${port}" -sTCP:LISTEN >/dev/null 2>&1; then
+                printf 'ok   port %s owned by pid %s\n' "${port}" "${PID}"
+            else
+                printf 'FAIL port %s not owned by pid %s\n' "${port}" "${PID}" >&2
+                failures=$((failures + 1))
+            fi
+        done
+    fi
+
+    local health_args=(-sS -w '\n%{http_code}')
+    if [[ -n "${PRIMARY_LOGIN}" ]]; then
+        health_args+=(-H "Tailscale-User-Login: ${PRIMARY_LOGIN}")
+    fi
+    local health_out health_body health_code
+    health_out="$(curl "${health_args[@]}" "${CONTROL_PLANE_URL}/api/v1/health" 2>/dev/null || printf '\n000')"
+    health_code="$(printf '%s' "${health_out}" | tail -n 1)"
+    health_body="$(printf '%s' "${health_out}" | sed '$d')"
+    if [[ "${health_code}" == "200" ]] && printf '%s' "${health_body}" | grep -q '"service":"tachyon-server"'; then
+        printf 'ok   control plane health 200 (%s)\n' "${health_body}"
+    else
+        printf 'FAIL control plane health returned %s (%s)\n' "${health_code}" "${health_body}" >&2
+        failures=$((failures + 1))
+    fi
+
+    if [[ -f "${DB_PATH}" ]]; then
+        local node_count slot_count
+        node_count="$(sqlite3 -readonly "${DB_PATH}" "SELECT COUNT(*) FROM runner_nodes WHERE is_local = 1;")"
+        slot_count="$(sqlite3 -readonly "${DB_PATH}" "SELECT COUNT(*) FROM runner_slots;")"
+        if [[ "${node_count}" -eq 1 && "${slot_count}" -ge "${LOCAL_SLOTS}" ]]; then
+            printf 'ok   sqlite db healthy (path=%s nodes=%s slots=%s)\n' "${DB_PATH}" "${node_count}" "${slot_count}"
+        else
+            printf 'FAIL sqlite bootstrap mismatch (nodes=%s slots=%s expected_slots>=%s)\n' "${node_count}" "${slot_count}" "${LOCAL_SLOTS}" >&2
+            failures=$((failures + 1))
+        fi
+    else
+        printf 'FAIL sqlite db missing at %s\n' "${DB_PATH}" >&2
+        failures=$((failures + 1))
+    fi
+
+    if [[ "${failures}" -gt 0 ]]; then
+        exit 1
+    fi
+}
+
+cmd_env() {
+    local run_id=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            *) printf 'ERROR: unknown env option: %s\n' "$1" >&2; exit 2 ;;
+        esac
+    done
+    run_id="$(resolve_run_id "${run_id}")"
+    load_state "${run_id}"
+    printf 'RUN_ID=%s\n' "${RUN_ID}"
+    printf 'PID=%s\n' "${PID}"
+    printf 'CONTROL_PLANE_URL=%s\n' "${CONTROL_PLANE_URL}"
+    printf 'WEBHOOK_URL=%s\n' "${WEBHOOK_URL}"
+    printf 'CONTAINER_URL=%s\n' "${CONTAINER_URL}"
+    printf 'DB_PATH=%s\n' "${DB_PATH}"
+    printf 'SERVER_LOG=%s\n' "${SERVER_LOG}"
+    printf 'EVIDENCE_DIR=%s\n' "${EVIDENCE_DIR}"
+}
+
+cmd_http() {
+    local run_id=""
+    if [[ "${1:-}" == "--run-id" ]]; then
+        run_id="$2"
+        shift 2
+    fi
+    run_id="$(resolve_run_id "${run_id}")"
+    load_state "${run_id}"
+
+    if [[ $# -lt 3 ]]; then
+        printf 'ERROR: usage: control-tachyon http [--run-id <id>] <control|webhook|container> <METHOD> <PATH> [curl args...]\n' >&2
+        exit 2
+    fi
+    local surface="$1" method="$2" path="$3"
+    shift 3
+
+    local base_url=""
+    case "${surface}" in
+        control) base_url="${CONTROL_PLANE_URL}" ;;
+        webhook) base_url="${WEBHOOK_URL}" ;;
+        container) base_url="${CONTAINER_URL}" ;;
+        *) printf 'ERROR: unknown surface `%s` (expected control, webhook, or container)\n' "${surface}" >&2; exit 2 ;;
+    esac
+
+    curl -sS -i -X "${method}" "$@" "${base_url}${path}"
+}
+
+cmd_sign_webhook() {
+    local run_id="" secret_override=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            --secret) secret_override="$2"; shift 2 ;;
+            *) break ;;
+        esac
+    done
+    if [[ $# -lt 1 ]]; then
+        printf 'ERROR: usage: control-tachyon sign-webhook [--run-id <id>] [--secret <override>] <payload|@file>\n' >&2
+        exit 2
+    fi
+    local payload_arg="$1"
+    local secret="${secret_override}"
+    if [[ -z "${secret}" ]]; then
+        run_id="$(resolve_run_id "${run_id}")"
+        load_state "${run_id}"
+        secret="${WEBHOOK_SECRET}"
+    fi
+    if [[ -z "${secret}" ]]; then
+        printf 'ERROR: no webhook secret configured for this run\n' >&2
+        exit 1
+    fi
+
+    python3 - "${secret}" "${payload_arg}" <<'PY'
+import hashlib, hmac, sys
+
+secret = sys.argv[1].encode("utf-8")
+arg = sys.argv[2]
+if arg.startswith("@"):
+    with open(arg[1:], "rb") as f:
+        body = f.read()
+else:
+    body = arg.encode("utf-8")
+digest = hmac.new(secret, body, hashlib.sha256).hexdigest()
+print(f"sha256={digest}")
+PY
+}
+
+cmd_mint_cache_token() {
+    local run_id="" ttl="300" expired="false" secret_override=""
+    local job_id=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            --ttl) ttl="$2"; shift 2 ;;
+            --expired) expired="true"; shift ;;
+            --secret) secret_override="$2"; shift 2 ;;
+            *)
+                if [[ -z "${job_id}" ]]; then
+                    job_id="$1"
+                    shift
+                else
+                    printf 'ERROR: unexpected argument: %s\n' "$1" >&2
+                    exit 2
+                fi
+                ;;
+        esac
+    done
+    if [[ -z "${job_id}" ]]; then
+        printf 'ERROR: usage: control-tachyon mint-cache-token [--run-id <id>] <job_id> [--ttl <secs>] [--expired] [--secret <override>]\n' >&2
+        exit 2
+    fi
+    local secret="${secret_override}"
+    if [[ -z "${secret}" ]]; then
+        run_id="$(resolve_run_id "${run_id}")"
+        load_state "${run_id}"
+        secret="${CACHE_TOKEN_SECRET:-${APP_KEY}}"
+    fi
+    if [[ -z "${secret}" ]]; then
+        printf 'ERROR: no cache token secret or APP_KEY configured for this run\n' >&2
+        exit 1
+    fi
+
+    python3 - "${secret}" "${job_id}" "${ttl}" "${expired}" <<'PY'
+import base64, hashlib, hmac, json, sys, time
+
+secret = sys.argv[1].encode("utf-8")
+job_id = int(sys.argv[2])
+ttl = int(sys.argv[3])
+expired = sys.argv[4] == "true"
+
+now = int(time.time())
+if expired:
+    issued_at = now - 120
+    expires_at = now - 60
+else:
+    issued_at = now
+    expires_at = now + ttl
+
+key = hmac.new(b"tachyon-cache-job-token-key-v1", secret, hashlib.sha256).digest()
+claims = {"job_id": job_id, "issued_at_unix": issued_at, "expires_at_unix": expires_at}
+payload_bytes = json.dumps(claims, separators=(",", ":")).encode("utf-8")
+payload_b64 = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+sig = hmac.new(key, b"tachyon-cache-job-token-v1:" + payload_b64.encode("ascii"), hashlib.sha256).digest()
+sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+print(f"{payload_b64}.{sig_b64}")
+PY
+}
+
+cmd_cli() {
+    ensure_binaries
+    if [[ "${1:-}" == "--run-id" ]]; then
+        shift 2
+    fi
+    if [[ "${1:-}" == "--" ]]; then
+        shift
+    fi
+    "${CLI_BIN}" "$@"
+}
+
+cmd_db() {
+    local run_id=""
+    if [[ "${1:-}" == "--run-id" ]]; then
+        run_id="$2"
+        shift 2
+    fi
+    run_id="$(resolve_run_id "${run_id}")"
+    load_state "${run_id}"
+    if [[ $# -lt 1 ]]; then
+        printf 'ERROR: usage: control-tachyon db [--run-id <id>] <sql>\n' >&2
+        exit 2
+    fi
+    sqlite3 -readonly -header -column "${DB_PATH}" "$1"
+}
+
+cmd_cleanup() {
+    local run_id=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) run_id="$2"; shift 2 ;;
+            *) printf 'ERROR: unknown cleanup option: %s\n' "$1" >&2; exit 2 ;;
+        esac
+    done
+    run_id="$(resolve_run_id "${run_id}")"
+    local run_dir="/tmp/tachyon-verify-run-${run_id}"
+    local evidence_dir="/tmp/tachyon-verify-evidence-${run_id}"
+
+    if [[ -f "${run_dir}/state.env" ]]; then
+        load_state "${run_id}"
+        stop_pid "${PID}"
+    elif [[ -f "${run_dir}/server.pid" ]]; then
+        stop_pid "$(cat "${run_dir}/server.pid")"
+    fi
+
+    rm -rf "${run_dir}"
+    printf 'cleaned run state %s (evidence preserved at %s)\n' "${run_dir}" "${evidence_dir}"
+}
+
+main() {
+    if [[ $# -lt 1 ]]; then
+        usage >&2
+        exit 2
+    fi
+    local cmd="$1"
+    shift
+    case "${cmd}" in
+        launch) cmd_launch "$@" ;;
+        doctor) cmd_doctor "$@" ;;
+        env) cmd_env "$@" ;;
+        http) cmd_http "$@" ;;
+        sign-webhook) cmd_sign_webhook "$@" ;;
+        mint-cache-token) cmd_mint_cache_token "$@" ;;
+        cli) cmd_cli "$@" ;;
+        db) cmd_db "$@" ;;
+        cleanup) cmd_cleanup "$@" ;;
+        -h|--help|help) usage ;;
+        *) printf 'ERROR: unknown command `%s`\n' "${cmd}" >&2; usage >&2; exit 2 ;;
+    esac
+}
+
+main "$@"
