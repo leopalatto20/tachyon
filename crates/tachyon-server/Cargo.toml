@@ -30,6 +30,7 @@ subtle.workspace = true
 tachyon-shared.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 zeroize.workspace = true

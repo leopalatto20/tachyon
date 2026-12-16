@@ -6,6 +6,7 @@
 mod error;
 mod github;
 mod health;
+mod repository;
 
 pub use error::{ApiErrorCode, ApiErrorResponse};
 pub use github::{
@@ -14,3 +15,4 @@ pub use github::{
     GithubManifestStartResponse,
 };
 pub use health::{HealthResponse, HealthStatus};
+pub use repository::{AvailableRepositoryResponse, RegisterRepositoryRequest, RepositoryResponse};

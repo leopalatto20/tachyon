@@ -1,5 +1,8 @@
 mod bootstrap_local_node;
 pub mod github_pairing;
+pub mod github_webhooks;
+pub mod installations;
+pub mod repositories;
 
 pub use bootstrap_local_node::{
     BootstrapOptions, BootstrapReport, HostHardware, bootstrap_local_node, bootstrap_local_node_if_ready,

@@ -10,6 +10,38 @@ use laravel::crypt::{Cipher, Encrypter};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+pub mod mock_github;
+
+/// Throwaway RSA key used to sign App JWTs against mock GitHub servers.
+pub const TEST_RSA_PKCS1_PEM: &str = "\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAouDZjUPwfJW40abjnBXmdkFusDP4Lcmkkb+t1cv4jyOlD1XS
+R70govcS62tOFWt4e/KiXikuKmAHiZOiqXpk31v2ErHxm7+OLeP2E3kd6Z87MkNU
+vUotttye1Wg5vvTsR1OvtoLAMdPwufqb7R2JIs5t/wjgYqbNj1tQ0ZPa/DM92XKD
+jnaOOEeQIpa7rpgpjd7mgPmTEi0/wnTLDC8/KpMDyP8flindta40pmOxeOGHDaM9
+lakf/DI3Yq7zDkAxzkgjyhFW9AZiwhYhxMtsDhdKyYIC8H1T8kPJ78JJXjzJMndY
+lzNvnZ99F5xsjeYbeTYKrtE5KIxbFbTEj/Qx8QIDAQABAoIBAAIo4xmZbgXo4lN9
+WAVI0Q5+XZ5eggrxYopANWjhVIFpYpXqeGhVHKqshgazHIzyKN3T4M1I1IDhVxg+
+6eg/ZDkF+iRTUbXT+2mmXSvy7i+b2egXtnbwFd0X3c9Mm39ptfxYIrtTzoKaodWF
+ei3Rt3DLte+syXTla1JcTp0Izd2MNvdxulsVa5yGi2OViZxShHel8k34KquhBVCs
+dOOgPzQrwF23eK135Heq/jQ2jrDlGphKejv3c5aN/AEQumEc03zCPPK+HX2LJSJg
+7QFy/9TxLh+2S0d3T+lrdjyerQ1c14HtCq3fdnxJsBcfsYRvW0AQzEgtDr8tM++K
+EP6UsAECgYEA2gbWCMRNqkqdGyhVx9osClMdCLBJcrgOTvcSFAEwJw3yjBgdCkCg
+wQo2e4wAhTVupmW2f1UzW2nj1YPHdUB9oWO61tB3893M7lOcNRgs7ec/OuL+zsze
+f8+1h+a9ByGgGaMiL5FjOHP+9lFK7pUxmqQ9fVsuybJHwmkt+i3mUQECgYEAvz8c
+ZClg89otR93+nKwGjMTMfFSGsfC/gmmmArqIbIlYImqGDfyyFEGS3PuGjVhs12hF
+jhpBdjVXWZuFjlkKj/MHWQ8V7jwKHtiC8ZJmJJz4vgkmtFtrKfCo31KxsP3lMYsL
+7FytDbLbCexiY7cMYl1aQQkAujgfvUd7JO0x8PECgYEA2XAX5YZhLoRbSspfQoGD
+ioh5XEDz/0Uwf/BIR0soCssOKkmiLKdnqx3UWEK4AiHXyHuIFlWScoiYgEh8k6NN
+p7cejz45YyzBRK5+CzWhGWKW3NOl6/jFrhIoqPCldIdEdE0NuwL0QUjt7hoE8Qw5
+/E/wQyS89MqoZmsfP3KnUAECgYApEqnLTSO4W2QcKi4zgbKKav2rug+Pia/nlz8D
+GQKRpNGb2prdyCaKuSaMdSyJkLMXdBp0EWl7tKsE4KTHVJIzJjOuydGg754Qz9kX
+fqSXOmsljRuV4ohaYogyJjVpWK3vfPhbk+/KoF3wfKcI2Vg8i+YFT6SrWcBfS0nE
+PXjbUQKBgGob56LR8X3o5zpz0ufrHv/GoyteKA5B72rtm4HeANKj3CKPeNn904Em
+L9WkQxv0Y6i+gleYvNQ/IFVHI9QaPOLN49fctAgOYRy5+ozmgyf15scw1tyC7piz
+Sfnivp3MQPX4zFz/1Tz9WNzRSTAWcwTmBStSZxqeKJlHRyaLZ39I
+-----END RSA PRIVATE KEY-----";
+
 /// Configuration knobs for spawning an isolated three-surface `TestApp`.
 #[derive(Clone, Debug)]
 pub struct TestAppOptions {
@@ -23,6 +55,7 @@ pub struct TestAppOptions {
     pub github_api_base_url: Option<String>,
     pub tailscale_funnel_host: Option<String>,
     pub database_url: Option<String>,
+    pub queue_connection: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -38,6 +71,7 @@ impl Default for TestAppOptions {
             github_api_base_url: None,
             tailscale_funnel_host: None,
             database_url: None,
+            queue_connection: None,
         }
     }
 }
@@ -149,6 +183,9 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
     if let Some(database_url) = options.database_url {
         envs.push(("DATABASE_URL", database_url));
     }
+    if let Some(queue_connection) = options.queue_connection {
+        envs.push(("QUEUE_CONNECTION", queue_connection));
+    }
 
     let application = app::testing::configure().with_envs(envs).create();
     application
@@ -186,4 +223,39 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         shutdown: Some(shutdown_tx),
         server_handle: Some(server_handle),
     }
+}
+
+/// Unique on-disk SQLite URL so concurrently running black-box tests never share state.
+pub fn unique_sqlite_url(label: &str) -> (String, std::path::PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("tachyon-test-{label}-{}-{nanos}.sqlite", std::process::id()));
+    let url = format!(
+        "sqlite://{}?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=5000",
+        path.display()
+    );
+    (url, path)
+}
+
+/// Pair a GitHub App through the Control Plane so the broker can mint App JWTs.
+pub async fn pair_github_app(server: &TestApp, webhook_secret: &str) {
+    let response = server
+        .client
+        .post(server.control_url("/api/v1/github/setup"))
+        .header(app::http::middleware::TAILSCALE_USER_LOGIN_HEADER, "alice@example.com")
+        .json(&tachyon_shared::GithubAppSetupRequest {
+            app_id: 424_242,
+            slug: "tachyon-test".to_owned(),
+            webhook_url: "https://tachyon.tailnet.ts.net/webhooks/github".to_owned(),
+            private_key_pem: TEST_RSA_PKCS1_PEM.to_owned(),
+            webhook_secret: webhook_secret.to_owned(),
+            name: None,
+            html_url: None,
+        })
+        .send()
+        .await
+        .expect("pair request");
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "GitHub App pairing failed");
 }
