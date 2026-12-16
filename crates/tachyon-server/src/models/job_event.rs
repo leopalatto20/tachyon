@@ -8,6 +8,9 @@ use crate::models::WorkflowJob;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum JobEventType {
+    JobQueued,
+    JobStarted,
+    JobCompleted,
     StatusChanged,
     SlotAssigned,
     LogChunk,
@@ -37,6 +40,7 @@ pub struct JobEvent {
     pub message: String,
     pub payload_json: Option<serde_json::Value>,
     pub occurred_at: Timestamp,
+    pub dedup_key: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 

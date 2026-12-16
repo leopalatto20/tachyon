@@ -25,6 +25,30 @@ pub enum WorkflowJobConclusion {
     TimedOut,
     Skipped,
     Neutral,
+    ActionRequired,
+    Stale,
+}
+
+impl WorkflowJobStatus {
+    /// Forward-only lifecycle rank (`queued < in_progress < terminal`) used to reject regressions.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Queued => 0,
+            Self::InProgress => 1,
+            Self::Completed | Self::Cancelled | Self::Failed => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        self.rank() == 2
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
 }
 
 #[model]
