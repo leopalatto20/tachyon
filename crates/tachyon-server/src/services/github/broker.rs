@@ -159,6 +159,14 @@ pub struct GitHubCredentialBroker {
     cache_generation: Arc<AtomicU64>,
     in_flight: Arc<Mutex<HashMap<TokenCacheKey, InFlightSlot>>>,
     pairing_lock: Arc<tokio::sync::Mutex<()>>,
+    listings: Arc<Mutex<ListingCache>>,
+}
+
+/// Last `ETag`-validated listing snapshots, replayed when GitHub answers `304 Not Modified`.
+#[derive(Default)]
+struct ListingCache {
+    installations: Option<(String, Vec<GitHubInstallationSummary>)>,
+    repositories: HashMap<i64, (String, Vec<GitHubRepositorySummary>)>,
 }
 
 impl GitHubCredentialBroker {
@@ -178,6 +186,7 @@ impl GitHubCredentialBroker {
             cache_generation: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             pairing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            listings: Arc::new(Mutex::new(ListingCache::default())),
         }
     }
 
@@ -219,15 +228,100 @@ impl GitHubCredentialBroker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.clear();
+        drop(cache);
+        *self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ListingCache::default();
     }
 
-    /// Evict every cached token belonging to `installation_id` across all attenuation scopes.
+    /// Evict every cached token and listing snapshot belonging to `installation_id` across all attenuation scopes.
     pub fn evict_installation(&self, installation_id: i64) {
         let mut cache = self
             .token_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.retain(|key, _| key.installation_id != installation_id);
+        drop(cache);
+        self.listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .repositories
+            .remove(&installation_id);
+    }
+
+    /// Whether any installation token for `installation_id` is cached (any scope).
+    #[must_use]
+    pub fn has_cached_tokens(&self, installation_id: i64) -> bool {
+        self.token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .any(|key| key.installation_id == installation_id)
+    }
+
+    /// Current installations of the paired App, revalidating the last snapshot with `If-None-Match`.
+    pub async fn current_installations(&self) -> Result<Vec<GitHubInstallationSummary>, GitHubError> {
+        let cached_etag = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .installations
+            .as_ref()
+            .map(|(etag, _)| etag.clone());
+
+        match self.list_installations(cached_etag.as_deref()).await? {
+            ConditionalResponse::Modified { data, etag } => {
+                let mut listings = self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                listings.installations = etag.map(|etag| (etag, data.clone()));
+                Ok(data)
+            }
+            ConditionalResponse::NotModified => Ok(self
+                .listings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .installations
+                .as_ref()
+                .map(|(_, data)| data.clone())
+                .unwrap_or_default()),
+        }
+    }
+
+    /// Repositories accessible to `installation_id`, revalidating the last snapshot with `If-None-Match`.
+    pub async fn current_installation_repositories(
+        &self,
+        installation_id: i64,
+    ) -> Result<Vec<GitHubRepositorySummary>, GitHubError> {
+        let cached_etag = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .repositories
+            .get(&installation_id)
+            .map(|(etag, _)| etag.clone());
+
+        match self
+            .list_installation_repositories(installation_id, cached_etag.as_deref())
+            .await?
+        {
+            ConditionalResponse::Modified { data, etag } => {
+                let mut listings = self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match etag {
+                    Some(etag) => {
+                        listings.repositories.insert(installation_id, (etag, data.clone()));
+                    }
+                    None => {
+                        listings.repositories.remove(&installation_id);
+                    }
+                }
+                Ok(data)
+            }
+            ConditionalResponse::NotModified => Ok(self
+                .listings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .repositories
+                .get(&installation_id)
+                .map(|(_, data)| data.clone())
+                .unwrap_or_default()),
+        }
     }
 
     /// Mint a fresh RS256 App JWT using the persisted, envelope-encrypted private key.
