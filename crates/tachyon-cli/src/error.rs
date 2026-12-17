@@ -76,6 +76,13 @@ pub enum CliError {
         source: std::io::Error,
     },
 
+    #[error("failed to write file `{}`: {source}", path.display())]
+    FileWrite {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("failed to serialize output: {0}")]
     Serialization(#[from] serde_json::Error),
 
@@ -100,6 +107,7 @@ impl CliError {
             | Self::InvalidResponse { .. }
             | Self::StreamError { .. }
             | Self::FileRead { .. }
+            | Self::FileWrite { .. }
             | Self::Serialization(_)
             | Self::Io(_) => EXIT_OPERATIONAL_ERROR,
         }

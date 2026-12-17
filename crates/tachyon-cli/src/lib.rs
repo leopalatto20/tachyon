@@ -1,6 +1,7 @@
 pub mod client;
 pub mod commands;
 pub mod config;
+pub mod doctor;
 pub mod error;
 pub mod output;
 pub mod sse;
@@ -173,11 +174,17 @@ pub async fn run(cli: Cli, env: &CliEnv, style: OutputStyle, out: &mut impl Writ
             commands::github::run(command, &client, style, out).await?;
             Ok(EXIT_SUCCESS)
         }
-        Command::Repo { command } => {
-            let client = build_configured_client(cli.host.as_deref(), env)?;
-            commands::repo::run(command, &client, style, out).await?;
-            Ok(EXIT_SUCCESS)
-        }
+        Command::Repo { command } => match command {
+            RepoCommand::Doctor(args) => {
+                commands::doctor::run(args, cli.host.as_deref(), env, style, out).await?;
+                Ok(EXIT_SUCCESS)
+            }
+            other => {
+                let client = build_configured_client(cli.host.as_deref(), env)?;
+                commands::repo::run(other, &client, style, out).await?;
+                Ok(EXIT_SUCCESS)
+            }
+        },
         Command::Poll(args) => {
             let client = build_configured_client(cli.host.as_deref(), env)?;
             commands::poll::run(args, &client, style, out).await
