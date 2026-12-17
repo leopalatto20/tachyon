@@ -1,7 +1,9 @@
 pub mod client;
+pub mod commands;
 pub mod config;
 pub mod error;
 pub mod output;
+pub mod sse;
 
 use std::io::Write;
 
@@ -10,6 +12,7 @@ use serde::Serialize;
 use tachyon_shared::{HealthResponse, HealthStatus};
 
 use crate::client::TachyonClient;
+use crate::commands::logs::LogsArgs;
 use crate::config::{CliEnv, ServerUrl, resolve_host, save_host_atomically};
 use crate::error::{CliError, EXIT_SUCCESS};
 use crate::output::{OutputStyle, Tone, write_json};
@@ -43,6 +46,9 @@ pub enum Command {
         /// Base URL of the Tachyon Control Plane (e.g. `https://tachyon.tailnet.ts.net`).
         url: String,
     },
+
+    /// Fetch step-indexed NVMe job logs or follow live logs over resumable SSE (`--follow`).
+    Logs(LogsArgs),
 }
 
 #[derive(Debug, Serialize)]
@@ -121,6 +127,11 @@ pub async fn run(cli: Cli, env: &CliEnv, style: OutputStyle, out: &mut impl Writ
                     health_status_label(health.status, style)
                 )?;
             }
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Logs(args) => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::logs::run(args, &client, style, out).await?;
             Ok(EXIT_SUCCESS)
         }
     }
