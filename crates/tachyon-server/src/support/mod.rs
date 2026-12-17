@@ -5,7 +5,7 @@ pub mod secret;
 pub mod types;
 
 pub use db::{lock_repository_row, write_transaction, write_transaction_with_attempts};
-pub use ids::{GitHubAppId, GitHubInstallationId, GitHubRepoId, LocalInstallationId};
+pub use ids::{GitHubAppId, GitHubInstallationId, GitHubRepoId, LocalInstallationId, RunnerSlotId, WorkflowJobId};
 pub use labels::{
     LabelError, MAX_LABEL_LENGTH, MAX_REPOSITORY_LABELS, RunnerLabels, canonical_label, labels_satisfied,
 };
