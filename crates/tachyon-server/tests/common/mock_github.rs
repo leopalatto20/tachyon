@@ -26,6 +26,7 @@ pub struct MockGitHubState {
     pub installation_not_modified: AtomicUsize,
     pub repository_lists: AtomicUsize,
     pub repository_not_modified: AtomicUsize,
+    pub jit_configs_minted: AtomicUsize,
 }
 
 impl MockGitHubState {
@@ -85,6 +86,10 @@ pub async fn spawn_mock_github() -> MockGitHub {
         .route("/app/installations/{installation_id}/access_tokens", post(issue_token))
         .route("/app/installations", get(list_installations))
         .route("/installation/repositories", get(list_repositories))
+        .route(
+            "/repos/{owner}/{repo}/actions/runners/generate-jitconfig",
+            post(generate_jit_config),
+        )
         .with_state(Arc::clone(&state));
 
     let handle = tokio::spawn(async move {
@@ -155,4 +160,31 @@ fn conditional(headers: &HeaderMap, body: Value, not_modified: &AtomicUsize) -> 
     let mut response_headers = HeaderMap::new();
     response_headers.insert("etag", HeaderValue::from_str(&etag).expect("etag header"));
     (StatusCode::OK, response_headers, Json(body)).into_response()
+}
+
+async fn generate_jit_config(
+    State(state): State<Arc<MockGitHubState>>,
+    Path((owner, repo)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let seq = state.jit_configs_minted.fetch_add(1, Ordering::SeqCst) + 1;
+    let runner_name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("tachyon-runner")
+        .to_owned();
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "runner": {
+                "id": 9000 + seq as i64,
+                "name": runner_name,
+                "os": "linux",
+                "status": "offline",
+                "busy": false
+            },
+            "encoded_jit_config": format!("jit-{owner}-{repo}-{seq}")
+        })),
+    )
+        .into_response()
 }
