@@ -8,14 +8,15 @@ use app::models::{
     GithubInstallation, JobEvent, JobEventLevel, JobEventType, Repository, WorkflowJob, WorkflowJobConclusion,
     WorkflowJobStatus,
 };
-use app::services::{JobEventBroadcaster, JobEventNotification};
+use app::services::{JobCancellationRegistry, JobEventBroadcaster, JobEventNotification};
 use app::support::write_transaction;
 use laravel::model::{create, update};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tachyon_shared::{
-    JobConclusion, JobEventKind, PollOutcome, PollResponse, RunListResponse, RunLookupResponse, RunStatus,
+    CancelOutcome, JobCancelResponse, JobConclusion, JobEventKind, JobStatus, PollOutcome, PollResponse, RerunOutcome,
+    RunListResponse, RunLookupResponse, RunRerunResponse, RunStatus,
 };
 
 use crate::common::mock_github::{MockGitHub, installation_json, repository_json, spawn_mock_github};
@@ -108,6 +109,13 @@ impl Harness {
             .await
     }
 
+    async fn reload(&self, job_id: i64) -> WorkflowJob {
+        self.server
+            .app
+            .scope(async || WorkflowJob::find_or_fail(job_id).await.unwrap())
+            .await
+    }
+
     /// Commit one projected event without broadcasting it.
     async fn commit_event(&self, job_id: i64, event: PendingJobEvent) -> JobEventNotification {
         self.server
@@ -148,6 +156,14 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "GET {path}: {body}");
         serde_json::from_str(&body)
             .map_err(|err| format!("decode {path}: {err}: {body}"))
+            .unwrap()
+    }
+
+    async fn post<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> T {
+        let (status, text) = self.call(Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::OK, "POST {path}: {text}");
+        serde_json::from_str(&text)
+            .map_err(|err| format!("decode {path}: {err}: {text}"))
             .unwrap()
     }
 
@@ -555,6 +571,113 @@ async fn run_lookup_resolves_latest_attempt_with_error_tails() {
         .call(Method::GET, &format!("/api/v1/runs/lookup?repo={REPO}&run_id=1"), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_is_idempotent_and_reconciles_local_and_upstream() {
+    let harness = Harness::start("cancel").await;
+    let queued = harness.job(JobSpec::new(9101, "build")).await;
+
+    let cancelled: JobCancelResponse = harness.post(&format!("/api/v1/jobs/{}/cancel", queued.id), None).await;
+    assert_eq!(cancelled.outcome, CancelOutcome::Cancelled);
+    assert!(cancelled.upstream_run_cancelled);
+    assert_eq!(cancelled.status, JobStatus::Cancelled);
+    assert_eq!(cancelled.conclusion, Some(JobConclusion::Cancelled));
+    assert_eq!(harness.mock.state.cancelled_runs(), vec![9101]);
+
+    let repeat: JobCancelResponse = harness.post(&format!("/api/v1/jobs/{}/cancel", queued.id), None).await;
+    assert_eq!(repeat.outcome, CancelOutcome::AlreadyTerminal);
+    assert!(!repeat.upstream_run_cancelled);
+    assert_eq!(
+        harness.mock.state.cancelled_runs(),
+        vec![9101],
+        "no second upstream call"
+    );
+
+    // A running job with a local executor is signalled and left for the executor to settle.
+    let running = harness.job(JobSpec::new(9102, "test").running()).await;
+    let registry = harness.server.app.resolve::<JobCancellationRegistry>().await;
+    let token = registry.token(running.id);
+    let signalled: JobCancelResponse = harness.post(&format!("/api/v1/jobs/{}/cancel", running.id), None).await;
+    assert!(signalled.executor_signalled);
+    assert!(token.is_cancelled());
+    assert_eq!(signalled.status, JobStatus::InProgress);
+
+    // GitHub reports the run already completed (409): still cancel locally.
+    let orphan = harness.job(JobSpec::new(9103, "deploy").running()).await;
+    harness
+        .mock
+        .state
+        .fail_run_actions(9103, 409, "Cannot cancel a workflow run that is completed.");
+    let reconciled: JobCancelResponse = harness.post(&format!("/api/v1/jobs/{}/cancel", orphan.id), None).await;
+    assert!(!reconciled.upstream_run_cancelled);
+    assert!(!reconciled.executor_signalled);
+    assert_eq!(reconciled.status, JobStatus::Cancelled);
+    assert!(harness.reload(orphan.id).await.duration_ms.is_some());
+
+    // Other upstream failures leave the job untouched.
+    let blocked = harness.job(JobSpec::new(9104, "e2e")).await;
+    harness.mock.state.fail_run_actions(9104, 500, "boom");
+    let (status, _) = harness
+        .call(Method::POST, &format!("/api/v1/jobs/{}/cancel", blocked.id), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(harness.reload(blocked.id).await.status, WorkflowJobStatus::Queued);
+
+    let (status, _) = harness.call(Method::POST, "/api/v1/jobs/424242/cancel", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn rerun_is_idempotent_for_active_and_green_runs() {
+    let harness = Harness::start("rerun").await;
+    harness
+        .job(JobSpec::new(9201, "test").concluded(WorkflowJobConclusion::Failure))
+        .await;
+    harness.job(JobSpec::new(9202, "test").running()).await;
+    harness
+        .job(JobSpec::new(9203, "test").concluded(WorkflowJobConclusion::Success))
+        .await;
+    harness
+        .job(JobSpec::new(9204, "test").concluded(WorkflowJobConclusion::Failure))
+        .await;
+
+    let requested: RunRerunResponse = harness
+        .post("/api/v1/runs/9201/rerun", Some(json!({ "failed_only": true })))
+        .await;
+    assert_eq!(requested.outcome, RerunOutcome::Requested);
+    assert!(requested.failed_only);
+
+    let active: RunRerunResponse = harness.post("/api/v1/runs/9202/rerun", None).await;
+    assert_eq!(active.outcome, RerunOutcome::AlreadyRunning);
+
+    let green: RunRerunResponse = harness
+        .post("/api/v1/runs/9203/rerun", Some(json!({ "failed_only": true })))
+        .await;
+    assert_eq!(green.outcome, RerunOutcome::NoFailedJobs);
+
+    let full: RunRerunResponse = harness.post("/api/v1/runs/9203/rerun", None).await;
+    assert_eq!(full.outcome, RerunOutcome::Requested);
+
+    harness
+        .mock
+        .state
+        .fail_run_actions(9204, 403, "This workflow is already running");
+    let raced: RunRerunResponse = harness.post("/api/v1/runs/9204/rerun", None).await;
+    assert_eq!(raced.outcome, RerunOutcome::AlreadyRunning);
+
+    assert_eq!(harness.mock.state.rerun_runs(), vec![(9201, true), (9203, false)]);
+
+    let (status, _) = harness.call(Method::POST, "/api/v1/runs/1/rerun", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = harness
+        .call(Method::POST, "/api/v1/runs/9201/rerun", Some(json!({ "bogus": 1 })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     harness.finish().await;
 }

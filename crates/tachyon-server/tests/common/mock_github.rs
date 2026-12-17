@@ -27,11 +27,30 @@ pub struct MockGitHubState {
     pub repository_lists: AtomicUsize,
     pub repository_not_modified: AtomicUsize,
     pub jit_configs_minted: AtomicUsize,
+    pub run_cancels: Mutex<Vec<i64>>,
+    pub run_reruns: Mutex<Vec<(i64, bool)>>,
+    pub run_action_failures: Mutex<HashMap<i64, (u16, String)>>,
 }
 
 impl MockGitHubState {
     pub fn set_installations(&self, installations: Vec<Value>) {
         *self.installations.lock().unwrap() = installations;
+    }
+
+    /// Make cancel/rerun requests for `run_id` fail with `status` and `message`.
+    pub fn fail_run_actions(&self, run_id: i64, status: u16, message: &str) {
+        self.run_action_failures
+            .lock()
+            .unwrap()
+            .insert(run_id, (status, message.to_owned()));
+    }
+
+    pub fn cancelled_runs(&self) -> Vec<i64> {
+        self.run_cancels.lock().unwrap().clone()
+    }
+
+    pub fn rerun_runs(&self) -> Vec<(i64, bool)> {
+        self.run_reruns.lock().unwrap().clone()
     }
 
     pub fn set_repositories(&self, installation_id: i64, repositories: Vec<Value>) {
@@ -89,6 +108,12 @@ pub async fn spawn_mock_github() -> MockGitHub {
         .route(
             "/repos/{owner}/{repo}/actions/runners/generate-jitconfig",
             post(generate_jit_config),
+        )
+        .route("/repos/{owner}/{repo}/actions/runs/{run_id}/cancel", post(cancel_run))
+        .route("/repos/{owner}/{repo}/actions/runs/{run_id}/rerun", post(rerun_run))
+        .route(
+            "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs",
+            post(rerun_failed_jobs),
         )
         .with_state(Arc::clone(&state));
 
@@ -187,4 +212,49 @@ async fn generate_jit_config(
         })),
     )
         .into_response()
+}
+
+fn run_action_failure(state: &MockGitHubState, run_id: i64) -> Option<Response> {
+    let failures = state.run_action_failures.lock().unwrap();
+    let (status, message) = failures.get(&run_id)?;
+    Some(
+        (
+            StatusCode::from_u16(*status).expect("status"),
+            Json(json!({ "message": message })),
+        )
+            .into_response(),
+    )
+}
+
+async fn cancel_run(
+    State(state): State<Arc<MockGitHubState>>,
+    Path((_owner, _repo, run_id)): Path<(String, String, i64)>,
+) -> Response {
+    if let Some(failure) = run_action_failure(&state, run_id) {
+        return failure;
+    }
+    state.run_cancels.lock().unwrap().push(run_id);
+    (StatusCode::ACCEPTED, Json(json!({}))).into_response()
+}
+
+async fn rerun_run(
+    State(state): State<Arc<MockGitHubState>>,
+    Path((_owner, _repo, run_id)): Path<(String, String, i64)>,
+) -> Response {
+    if let Some(failure) = run_action_failure(&state, run_id) {
+        return failure;
+    }
+    state.run_reruns.lock().unwrap().push((run_id, false));
+    (StatusCode::CREATED, Json(json!({}))).into_response()
+}
+
+async fn rerun_failed_jobs(
+    State(state): State<Arc<MockGitHubState>>,
+    Path((_owner, _repo, run_id)): Path<(String, String, i64)>,
+) -> Response {
+    if let Some(failure) = run_action_failure(&state, run_id) {
+        return failure;
+    }
+    state.run_reruns.lock().unwrap().push((run_id, true));
+    (StatusCode::CREATED, Json(json!({}))).into_response()
 }
