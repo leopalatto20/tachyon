@@ -16,6 +16,7 @@ mod github_credential_broker;
 mod github_webhooks;
 mod https_proxy;
 mod local_node_bootstrap;
+mod log_pipeline;
 mod repositories_api;
 mod supervised_daemon;
 mod welcome;
