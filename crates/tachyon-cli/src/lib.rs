@@ -2,7 +2,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tachyon_shared::HealthResponse;
+use tachyon_shared::{HealthResponse, JobLogsResponse};
 use thiserror::Error;
 use url::Url;
 
@@ -29,6 +29,26 @@ pub enum Command {
         /// Base URL of the Tachyon Control Plane (Tailscale Serve URL, or loopback URL when dev bypass is enabled).
         #[arg(long, default_value = "http://127.0.0.1:8000")]
         url: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch persisted NVMe step-indexed logs for a workflow job (`GET /api/v1/jobs/:id/logs`).
+    Logs {
+        /// Tachyon workflow job ID.
+        job_id: i64,
+        /// Base URL of the Tachyon Control Plane.
+        #[arg(long, default_value = "http://127.0.0.1:8000")]
+        url: String,
+        /// Filter logs to a single step number.
+        #[arg(long)]
+        step: Option<i64>,
+        /// Show only logs belonging to failed steps.
+        #[arg(long)]
+        failed_only: bool,
+        /// Return only the last N matching lines.
+        #[arg(long)]
+        tail: Option<usize>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -130,6 +150,66 @@ pub async fn run(cli: Cli, out: &mut impl Write) -> Result<(), CliError> {
                 writeln!(out, "{}", serde_json::to_string(&health)?)?;
             } else {
                 writeln!(out, "{} {} ({:?})", health.service, health.version, health.status)?;
+            }
+            Ok(())
+        }
+        Command::Logs {
+            job_id,
+            url,
+            step,
+            failed_only,
+            tail,
+            json,
+        } => {
+            let server = ServerUrl::parse(&url)?;
+            let mut query_parts = Vec::new();
+            if let Some(step_num) = step {
+                query_parts.push(format!("step={step_num}"));
+            }
+            if failed_only {
+                query_parts.push("failed_only=true".to_owned());
+            }
+            if let Some(tail_lines) = tail {
+                query_parts.push(format!("tail={tail_lines}"));
+            }
+            let path = if query_parts.is_empty() {
+                format!("/api/v1/jobs/{job_id}/logs")
+            } else {
+                format!("/api/v1/jobs/{job_id}/logs?{}", query_parts.join("&"))
+            };
+            let endpoint = server.endpoint(&path);
+            let client = build_http_client()?;
+            let response = client
+                .get(&endpoint)
+                .send()
+                .await
+                .map_err(|source| CliError::RequestFailed {
+                    url: endpoint.clone(),
+                    source,
+                })?;
+
+            if !response.status().is_success() {
+                return Err(CliError::UnexpectedStatus {
+                    url: endpoint,
+                    status: response.status().as_u16(),
+                });
+            }
+
+            let logs: JobLogsResponse = response
+                .json()
+                .await
+                .map_err(|source| CliError::InvalidResponse { url: endpoint, source })?;
+
+            if json {
+                writeln!(out, "{}", serde_json::to_string(&logs)?)?;
+            } else {
+                for entry in &logs.lines {
+                    if let Some(step_num) = entry.step_number {
+                        writeln!(out, "[step {step_num}] {}", entry.line)?;
+                    } else {
+                        writeln!(out, "{}", entry.line)?;
+                    }
+                }
             }
             Ok(())
         }
