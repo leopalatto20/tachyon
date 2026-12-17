@@ -211,6 +211,7 @@ PY
             TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED="${encrypted_webhook_secret}" \
             TACHYON_CACHE_TOKEN_SECRET="${cache_token_secret}" \
             TACHYON_GITHUB_API_BASE_URL="${github_api_url}" \
+            TACHYON_PROXY_CA_DIR="${run_dir}/proxy-ca" \
             "${SERVER_BIN}" migrate -n >"${migrate_log}" 2>&1
     ) || {
         printf 'ERROR: tachyon-server migrate failed:\n' >&2
@@ -243,6 +244,7 @@ PY
             TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED="${encrypted_webhook_secret}" \
             TACHYON_CACHE_TOKEN_SECRET="${cache_token_secret}" \
             TACHYON_GITHUB_API_BASE_URL="${github_api_url}" \
+            TACHYON_PROXY_CA_DIR="${run_dir}/proxy-ca" \
             "${SERVER_BIN}" serve \
                 --host 127.0.0.1 \
                 --port "${control_port}" \
@@ -262,6 +264,7 @@ PY
     cat >"${run_dir}/state.env" <<EOF
 RUN_ID='${run_id}'
 RUN_DIR='${run_dir}'
+PROXY_CA_DIR='${run_dir}/proxy-ca'
 EVIDENCE_DIR='${evidence_dir}'
 PID='${pid}'
 SERVER_BIN='${SERVER_BIN}'
