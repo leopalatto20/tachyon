@@ -12,7 +12,11 @@ use serde::Serialize;
 use tachyon_shared::{HealthResponse, HealthStatus};
 
 use crate::client::TachyonClient;
+use crate::commands::cache::CacheCommand;
+use crate::commands::github::GithubCommand;
+use crate::commands::host::HostCommand;
 use crate::commands::logs::LogsArgs;
+use crate::commands::repo::RepoCommand;
 use crate::config::{CliEnv, ServerUrl, resolve_host, save_host_atomically};
 use crate::error::{CliError, EXIT_SUCCESS};
 use crate::output::{OutputStyle, Tone, write_json};
@@ -47,8 +51,32 @@ pub enum Command {
         url: String,
     },
 
+    /// Inspect or pair the GitHub App installation.
+    Github {
+        #[command(subcommand)]
+        command: GithubCommand,
+    },
+
+    /// Manage Tachyon repositories.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+
     /// Fetch step-indexed NVMe job logs or follow live logs over resumable SSE (`--follow`).
     Logs(LogsArgs),
+
+    /// Inspect local runner host telemetry or cordon/uncordon admission.
+    Host {
+        #[command(subcommand)]
+        command: HostCommand,
+    },
+
+    /// Inspect or prune the local NVMe build cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -129,9 +157,29 @@ pub async fn run(cli: Cli, env: &CliEnv, style: OutputStyle, out: &mut impl Writ
             }
             Ok(EXIT_SUCCESS)
         }
+        Command::Github { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::github::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Repo { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::repo::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
         Command::Logs(args) => {
             let client = build_configured_client(cli.host.as_deref(), env)?;
             commands::logs::run(args, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Host { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::host::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Cache { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::cache::run(command, &client, style, out).await?;
             Ok(EXIT_SUCCESS)
         }
     }
