@@ -16,11 +16,11 @@ workspace = true
 [dependencies]
 clap.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 serde_json.workspace = true
 tachyon-shared.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

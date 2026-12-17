@@ -1,8 +1,12 @@
 use std::io::Write;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tachyon_shared::HealthResponse;
 use thiserror::Error;
+use url::Url;
+
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Command-line interface for interacting with Tachyon.
 #[derive(Debug, Parser)]
@@ -35,6 +39,8 @@ pub enum Command {
 pub enum CliError {
     #[error("invalid server URL `{url}`: {reason}")]
     InvalidUrl { url: String, reason: String },
+    #[error("failed to build HTTP client: {0}")]
+    HttpClient(#[source] reqwest::Error),
     #[error("request to `{url}` failed: {source}")]
     RequestFailed {
         url: String,
@@ -55,6 +61,31 @@ pub enum CliError {
     Io(#[from] std::io::Error),
 }
 
+/// Parsed Control Plane base URL guaranteed to use `http://` or `https://`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerUrl(String);
+
+impl ServerUrl {
+    fn parse(raw: &str) -> Result<Self, CliError> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        let parsed = Url::parse(trimmed).map_err(|err| CliError::InvalidUrl {
+            url: raw.to_owned(),
+            reason: err.to_string(),
+        })?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(CliError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "expected an http:// or https:// URL".to_owned(),
+            });
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("{}{path}", self.0)
+    }
+}
+
 /// Execute the parsed CLI command, writing output to `out`.
 pub async fn run(cli: Cli, out: &mut impl Write) -> Result<(), CliError> {
     match cli.command {
@@ -71,11 +102,12 @@ pub async fn run(cli: Cli, out: &mut impl Write) -> Result<(), CliError> {
             Ok(())
         }
         Command::Health { url, json } => {
-            // Reuse the workspace's `ring` provider (shared with `laravel-rust`) instead of pulling in `aws-lc-sys`.
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let endpoint = build_health_url(&url)?;
-            let response = reqwest::get(&endpoint)
+            let server = ServerUrl::parse(&url)?;
+            let endpoint = server.endpoint("/api/v1/health");
+            let client = build_http_client()?;
+            let response = client
+                .get(&endpoint)
+                .send()
                 .await
                 .map_err(|source| CliError::RequestFailed {
                     url: endpoint.clone(),
@@ -104,13 +136,10 @@ pub async fn run(cli: Cli, out: &mut impl Write) -> Result<(), CliError> {
     }
 }
 
-fn build_health_url(base_url: &str) -> Result<String, CliError> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err(CliError::InvalidUrl {
-            url: base_url.to_owned(),
-            reason: "expected an http:// or https:// URL".to_owned(),
-        });
-    }
-    Ok(format!("{trimmed}/api/v1/health"))
+fn build_http_client() -> Result<reqwest::Client, CliError> {
+    reqwest::Client::builder()
+        .timeout(DEFAULT_HTTP_TIMEOUT)
+        .user_agent(format!("tachyon-cli/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(CliError::HttpClient)
 }

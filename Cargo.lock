@@ -4093,11 +4093,11 @@ dependencies = [
  "clap",
  "predicates",
  "reqwest",
- "rustls",
  "serde_json",
  "tachyon-shared",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
