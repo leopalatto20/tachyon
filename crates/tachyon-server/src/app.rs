@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use laravel::crypt::Encrypter;
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
@@ -5,14 +7,14 @@ use laravel::{Application, inertia, model};
 use crate::actions;
 use crate::config::github::GitHubConfig;
 use crate::config::proxy::ProxyConfig;
-use crate::console::Serve;
+use crate::console::{CachePrune, Serve};
 use crate::http::middleware::{HandleInertiaRequests, tailscale_auth};
 use crate::models::User;
 use crate::routes;
 use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
 use crate::services::{
-    BootFencer, DaemonRuntime, JobCancellationRegistry, JobContainerDriver, JobEventBroadcaster, ProxyCaService,
-    ProxyHookChain, SlotReleaseNotifier,
+    BootFencer, CacheProxyHook, CacheService, DaemonRuntime, JobCancellationRegistry, JobContainerDriver,
+    JobEventBroadcaster, ProxyCaService, ProxyHookChain, SlotReleaseNotifier,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -33,9 +35,16 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(events);
             app.instance(slot_notifier);
             app.instance(proxy_ca);
-            app.instance(ProxyHookChain::new());
             app.instance(runtime);
             app.instance(JobContainerDriver::new());
+            app.singleton(async |app| {
+                let runtime = (*app.resolve::<DaemonRuntime>().await?).clone();
+                Ok(CacheService::from_config(app.config(), runtime))
+            });
+            app.singleton(async |app| {
+                let cache = (*app.resolve::<CacheService>().await?).clone();
+                Ok(ProxyHookChain::new().with_hook(Arc::new(CacheProxyHook::new(cache))))
+            });
             app.singleton(async |app| {
                 let github_config = app.config().section::<GitHubConfig>();
                 let client = GitHubClient::new(
@@ -57,6 +66,7 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_commands(|commands, _| {
             commands.add::<Serve>();
+            commands.add::<CachePrune>();
         })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
