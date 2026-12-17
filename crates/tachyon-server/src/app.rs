@@ -12,7 +12,7 @@ use crate::routes;
 use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
 use crate::services::{
     BootFencer, DaemonRuntime, JobCancellationRegistry, JobContainerDriver, JobEventBroadcaster, ProxyCaService,
-    SlotReleaseNotifier,
+    ProxyHookChain, SlotReleaseNotifier,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -31,6 +31,7 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(events);
             app.instance(slot_notifier);
             app.instance(ProxyCaService::new());
+            app.instance(ProxyHookChain::new());
             app.instance(runtime);
             app.instance(JobContainerDriver::new());
             app.singleton(async |app| {

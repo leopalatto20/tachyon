@@ -9,6 +9,6 @@ pub mod worker_pool;
 pub use daemon::{DaemonOptions, run_supervised_daemon};
 pub use docker::{BootFencer, JobContainerDriver, SharedContainerDriver};
 pub use job_cancellation::JobCancellationRegistry;
-pub use proxy::{HostAllowlist, ProxyCa, ProxyCaService};
+pub use proxy::{ContainerProxyState, HostAllowlist, ProxyCa, ProxyCaService, ProxyHookChain};
 pub use runtime::{DaemonRuntime, JobEventBroadcaster, JobEventNotification, SlotReleaseNotifier};
 pub use worker_pool::{WorkerPoolConfig, run_embedded_worker_pool};
