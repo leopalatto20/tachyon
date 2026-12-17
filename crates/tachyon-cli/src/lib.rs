@@ -171,8 +171,7 @@ pub async fn run(cli: Cli, env: &CliEnv, style: OutputStyle, out: &mut impl Writ
         }
         Command::Github { command } => {
             let client = build_configured_client(cli.host.as_deref(), env)?;
-            commands::github::run(command, &client, style, out).await?;
-            Ok(EXIT_SUCCESS)
+            commands::github::run(command, &client, env, style, out).await
         }
         Command::Repo { command } => match command {
             RepoCommand::Doctor(args) => {
