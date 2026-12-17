@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod daemon;
 pub mod docker;
 pub mod github;
@@ -6,6 +7,7 @@ pub mod proxy;
 pub mod runtime;
 pub mod worker_pool;
 
+pub use cache::{CacheProxyHook, CacheService};
 pub use daemon::{DaemonOptions, run_supervised_daemon};
 pub use docker::{BootFencer, JobContainerDriver, SharedContainerDriver};
 pub use job_cancellation::JobCancellationRegistry;

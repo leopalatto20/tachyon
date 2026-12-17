@@ -1,3 +1,4 @@
+pub mod cache;
 mod cors;
 pub mod database;
 pub mod docker;

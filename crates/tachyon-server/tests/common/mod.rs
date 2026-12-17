@@ -58,6 +58,9 @@ pub struct TestAppOptions {
     pub queue_connection: Option<String>,
     pub proxy_ca_dir: Option<std::path::PathBuf>,
     pub proxy_intercept_hosts: Option<String>,
+    pub cache_dir: Option<std::path::PathBuf>,
+    pub cache_max_bytes: Option<u64>,
+    pub cache_capability_host: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -76,6 +79,9 @@ impl Default for TestAppOptions {
             queue_connection: None,
             proxy_ca_dir: None,
             proxy_intercept_hosts: None,
+            cache_dir: None,
+            cache_max_bytes: None,
+            cache_capability_host: Some("127.0.0.1".to_owned()),
         }
     }
 }
@@ -92,6 +98,8 @@ pub struct TestApp {
     pub webhook_secret: Option<String>,
     pub proxy_ca_dir: std::path::PathBuf,
     cleanup_proxy_ca_dir: bool,
+    pub cache_dir: std::path::PathBuf,
+    cleanup_cache_dir: bool,
     shutdown: Option<oneshot::Sender<()>>,
     server_handle: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -131,6 +139,9 @@ impl Drop for TestApp {
         }
         if self.cleanup_proxy_ca_dir {
             let _ = std::fs::remove_dir_all(&self.proxy_ca_dir);
+        }
+        if self.cleanup_cache_dir {
+            let _ = std::fs::remove_dir_all(&self.cache_dir);
         }
     }
 }
@@ -212,6 +223,25 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         envs.push(("TACHYON_PROXY_INTERCEPT_HOSTS", intercept_hosts));
     }
 
+    let (cache_dir, cleanup_cache_dir) = match options.cache_dir {
+        Some(dir) => (dir, false),
+        None => (
+            std::env::temp_dir().join(format!(
+                "tachyon-test-cache-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            )),
+            true,
+        ),
+    };
+    envs.push(("TACHYON_CACHE_DIR", cache_dir.display().to_string()));
+    if let Some(max_bytes) = options.cache_max_bytes {
+        envs.push(("CACHE_MAX_BYTES", max_bytes.to_string()));
+    }
+    if let Some(cap_host) = options.cache_capability_host {
+        envs.push(("TACHYON_CACHE_CAPABILITY_HOST", cap_host));
+    }
+
     let application = app::testing::configure().with_envs(envs).create();
     application
         .boot()
@@ -224,6 +254,8 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
     let addrs = listeners
         .local_addrs()
         .expect("failed to read bound ephemeral surface addresses");
+    let runtime = (*application.resolve::<app::services::DaemonRuntime>().await).clone();
+    runtime.set_container_ingress_port(addrs.container.port());
 
     let cache_tokens = cache_job_token_verifier(&application);
     let routers = build_surface_routers(&application).await;
@@ -247,6 +279,8 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         webhook_secret: options.webhook_secret_plaintext,
         proxy_ca_dir,
         cleanup_proxy_ca_dir,
+        cache_dir,
+        cleanup_cache_dir,
         shutdown: Some(shutdown_tx),
         server_handle: Some(server_handle),
     }

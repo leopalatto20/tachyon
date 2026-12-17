@@ -14,16 +14,17 @@ use laravel::model::update;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::config::cache::CacheConfig;
 use crate::config::docker::DockerConfig;
 use crate::config::runner::RunnerConfig;
 use crate::http::surfaces::{BoundListeners, SurfaceRouters, serve_surfaces_with_grace};
 use crate::models::{RunnerNode, RunnerNodeStatus};
-use crate::services::DaemonRuntime;
 use crate::services::docker::{
     BollardContainerDriver, BootFencer, JobContainerDriver, OrphanReaper, ReaperMode, ReaperOptions,
     SharedContainerDriver, reconcile_abandoned_db_state, run_boot_reconciliation,
 };
 use crate::services::worker_pool::{WorkerPoolConfig, run_embedded_worker_pool};
+use crate::services::{CacheService, DaemonRuntime};
 use crate::support::write_transaction;
 
 /// Options controlling [`run_supervised_daemon`].
@@ -129,6 +130,17 @@ pub async fn run_supervised_daemon(
         let spawn_subprocesses = options.spawn_schedule_subprocesses;
         tracker.spawn(async move {
             run_embedded_scheduler(sched_app, sched_drain, spawn_subprocesses).await;
+        });
+    }
+
+    // 4b. Periodic in-process NVMe cache LRU evictor & orphan sweep loop (default every 15m).
+    {
+        let cache = (*app.resolve::<CacheService>().await).clone();
+        cache.attach_app(app.clone());
+        let interval = app.config().section::<CacheConfig>().evictor_interval();
+        let evictor_drain = runtime.drain_token();
+        tracker.spawn(async move {
+            run_cache_evictor_loop(cache, interval, evictor_drain).await;
         });
     }
 
@@ -410,6 +422,54 @@ async fn mark_local_node_draining(app: &Application) {
 
     if let Err(err) = result {
         tracing::warn!(error = %err, "failed to persist runner_nodes.status = draining");
+    }
+}
+
+async fn run_cache_evictor_loop(cache: CacheService, interval: Duration, drain_token: CancellationToken) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip immediate tick at startup; periodic ticks run on `interval`.
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = drain_token.cancelled() => {
+                if let Err(err) = cache.flush_hits().await {
+                    tracing::debug!(error = %err, "failed to flush coalesced cache hits on daemon drain");
+                }
+                break;
+            }
+            _ = ticker.tick() => {
+                match cache
+                    .run_eviction_and_sweep(tachyon_shared::CachePruneRequest::default())
+                    .await
+                {
+                    Ok(report) => {
+                        if report.expired_pending_entries > 0
+                            || report.evicted_entries > 0
+                            || report.orphan_files_removed > 0
+                            || report.orphan_dirs_removed > 0
+                            || report.missing_file_entries_cleaned > 0
+                        {
+                            tracing::info!(
+                                expired_pending = report.expired_pending_entries,
+                                evicted_entries = report.evicted_entries,
+                                evicted_bytes = report.evicted_bytes,
+                                orphan_files = report.orphan_files_removed,
+                                orphan_dirs = report.orphan_dirs_removed,
+                                missing_cleaned = report.missing_file_entries_cleaned,
+                                remaining_bytes = report.remaining_committed_bytes,
+                                "Periodic NVMe cache evictor pass reclaimed resources"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Periodic NVMe cache evictor pass failed");
+                    }
+                }
+            }
+        }
     }
 }
 

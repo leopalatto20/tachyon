@@ -22,6 +22,7 @@ use crate::http::middleware::{
     CacheJobClaims, CacheJobTokenState, CacheJobTokenVerifier, GitHubHmacState, cache_job_token_middleware,
     github_hmac_middleware,
 };
+use crate::services::cache::{CacheService, build_blob_capability_router};
 use crate::services::github::{GitHubCredentialBroker, LiveWebhookSecret};
 use crate::services::proxy::{ContainerProxyState, ProxyCaService, ProxyHookChain, serve_container_surface};
 use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster};
@@ -125,7 +126,9 @@ pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
     };
     let webhook = build_webhook_router(webhook_state, hmac_state, surfaces.webhook_max_body_bytes);
     let verifier = cache_job_token_verifier(app);
-    let container = build_container_router(verifier.clone());
+    let cache_service = (*app.resolve::<CacheService>().await).clone();
+    cache_service.attach_app(app.clone());
+    let container = build_container_router_with_cache(verifier.clone(), Some(cache_service));
     let proxy_ca = (*app.resolve::<ProxyCaService>().await).clone();
     let proxy_hooks = (*app.resolve::<ProxyHookChain>().await).clone();
     let container_proxy =
@@ -163,12 +166,27 @@ pub fn build_webhook_router(state: WebhookState, hmac_state: GitHubHmacState, ma
 
 /// Build the isolated Container Ingress router (ephemeral job-container endpoints only; all other paths return `404`).
 pub fn build_container_router(verifier: CacheJobTokenVerifier) -> Router {
-    Router::new()
+    build_container_router_with_cache(verifier, None)
+}
+
+/// Build the isolated Container Ingress router with optional capability-authenticated NVMe cache blob routes.
+///
+/// `/v1/cache/health` remains behind `cache_job_token_middleware`, while `/v1/cache/blobs/{entry_id}`
+/// is mounted on a separate sub-router that verifies HMAC capability URL signatures in constant time.
+pub fn build_container_router_with_cache(verifier: CacheJobTokenVerifier, cache: Option<CacheService>) -> Router {
+    let health_router = Router::new()
         .route("/v1/cache/health", get(cache_health_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             CacheJobTokenState::origin(verifier),
             cache_job_token_middleware,
-        ))
+        ));
+
+    let router = match cache {
+        Some(cache_service) => health_router.merge(build_blob_capability_router(cache_service)),
+        None => health_router,
+    };
+
+    router
         .method_not_allowed_fallback(surface_not_found)
         .fallback(surface_not_found)
 }

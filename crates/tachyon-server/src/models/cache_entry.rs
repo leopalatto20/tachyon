@@ -34,6 +34,8 @@ pub struct CacheEntry {
     pub compression: CacheCompression,
     #[default]
     pub status: CacheEntryStatus,
+    #[default]
+    pub hit_count: i64,
     pub last_accessed_at: Option<Timestamp>,
     pub expires_at: Option<Timestamp>,
     pub created_at: Timestamp,

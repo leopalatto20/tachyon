@@ -3,11 +3,13 @@
 //! Boundary rule: `tachyon-shared` MUST remain a pure data/contract crate with
 //! no web framework, database, or async runtime dependencies.
 
+mod cache;
 mod error;
 mod github;
 mod health;
 mod repository;
 
+pub use cache::{CachePruneRequest, CachePruneResponse, CacheStatsResponse};
 pub use error::{ApiErrorCode, ApiErrorResponse};
 pub use github::{
     GithubAppConfiguredVia, GithubAppManifest, GithubAppSetupRequest, GithubAppStatusResponse,
