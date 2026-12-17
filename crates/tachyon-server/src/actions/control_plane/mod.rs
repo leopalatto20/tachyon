@@ -1,6 +1,7 @@
 //! Control-Plane Read-and-Act API: List-Watch polling, the synthetic run read model,
 //! idempotent run/job/node commands, and USE-style host telemetry.
 
+pub mod poll;
 pub mod runs;
 
 use http::StatusCode;

@@ -63,6 +63,7 @@ pub struct TestAppOptions {
     pub cache_capability_host: Option<String>,
     pub logs_dir: Option<std::path::PathBuf>,
     pub log_max_bytes_per_job: Option<u64>,
+    pub poll_max_wait_seconds: Option<u64>,
 }
 
 impl Default for TestAppOptions {
@@ -86,6 +87,7 @@ impl Default for TestAppOptions {
             cache_capability_host: Some("127.0.0.1".to_owned()),
             logs_dir: None,
             log_max_bytes_per_job: None,
+            poll_max_wait_seconds: None,
         }
     }
 }
@@ -265,6 +267,10 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
     envs.push(("TACHYON_LOGS_DIR", logs_dir.display().to_string()));
     if let Some(max_bytes) = options.log_max_bytes_per_job {
         envs.push(("TACHYON_LOG_MAX_BYTES_PER_JOB", max_bytes.to_string()));
+    }
+
+    if let Some(max_wait) = options.poll_max_wait_seconds {
+        envs.push(("TACHYON_POLL_MAX_WAIT_SECONDS", max_wait.to_string()));
     }
 
     let application = app::testing::configure().with_envs(envs).create();

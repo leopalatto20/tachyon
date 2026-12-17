@@ -3,6 +3,7 @@ pub mod github_manifest;
 pub mod github_setup;
 pub mod github_status;
 pub mod job_logs;
+pub mod poll;
 pub mod repositories;
 pub mod repository_pauses;
 pub mod repository_resumes;

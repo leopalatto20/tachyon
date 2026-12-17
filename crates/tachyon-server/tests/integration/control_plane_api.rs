@@ -1,15 +1,22 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::time::{Duration, Instant};
+
 use app::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use app::http::middleware::TAILSCALE_USER_LOGIN_HEADER;
-use app::models::{GithubInstallation, Repository, WorkflowJob, WorkflowJobConclusion, WorkflowJobStatus};
-use app::services::JobEventNotification;
+use app::models::{
+    GithubInstallation, JobEvent, JobEventLevel, JobEventType, Repository, WorkflowJob, WorkflowJobConclusion,
+    WorkflowJobStatus,
+};
+use app::services::{JobEventBroadcaster, JobEventNotification};
 use app::support::write_transaction;
 use laravel::model::{create, update};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
-use tachyon_shared::{JobConclusion, RunListResponse, RunLookupResponse, RunStatus};
+use serde_json::{Value, json};
+use tachyon_shared::{
+    JobConclusion, JobEventKind, PollOutcome, PollResponse, RunListResponse, RunLookupResponse, RunStatus,
+};
 
 use crate::common::mock_github::{MockGitHub, installation_json, repository_json, spawn_mock_github};
 use crate::common::{TestApp, TestAppOptions, pair_github_app, spawn_app_with, unique_sqlite_url};
@@ -114,6 +121,24 @@ impl Harness {
             .await
     }
 
+    async fn max_event_id(&self) -> i64 {
+        self.server
+            .app
+            .scope(async || {
+                JobEvent::query()
+                    .order_by(JobEvent::id.desc())
+                    .first()
+                    .await
+                    .unwrap()
+                    .map_or(0, |event| event.id)
+            })
+            .await
+    }
+
+    async fn events(&self) -> JobEventBroadcaster {
+        (*self.server.app.resolve::<JobEventBroadcaster>().await).clone()
+    }
+
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, String) {
         call(&self.server, method, path, body).await
     }
@@ -198,6 +223,25 @@ async fn call(server: &TestApp, method: Method, path: &str, body: Option<Value>)
 }
 
 /// Start a poll in the background and give it time to subscribe and block on the broadcast channel.
+async fn spawn_poll(server: &TestApp, query: String) -> tokio::task::JoinHandle<(PollResponse, Instant)> {
+    let client = server.client.clone();
+    let url = server.control_url(&format!("/api/v1/poll?{query}"));
+    let handle = tokio::spawn(async move {
+        let response = client
+            .get(url)
+            .header(TAILSCALE_USER_LOGIN_HEADER, LOGIN)
+            .send()
+            .await
+            .expect("poll request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: PollResponse = response.json().await.expect("poll body");
+        (body, Instant::now())
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!handle.is_finished(), "poll must block while nothing changed");
+    handle
+}
+
 fn step_failed(number: i64, tail: &[&str]) -> PendingJobEvent {
     PendingJobEvent::step_failed(
         number,
@@ -206,6 +250,194 @@ fn step_failed(number: i64, tail: &[&str]) -> PendingJobEvent {
         tail.iter().map(|line| (*line).to_owned()).collect(),
         laravel::time::Timestamp::now(),
     )
+}
+
+fn unrelated_notification(sequence: i64) -> JobEventNotification {
+    JobEventNotification {
+        workflow_job_id: 999_999,
+        sequence,
+        event_type: JobEventType::LogChunk,
+        level: JobEventLevel::Debug,
+        message: "noise".to_owned(),
+        payload: json!({}),
+        occurred_at: laravel::time::Timestamp::now(),
+        dedup_key: None,
+    }
+}
+
+#[tokio::test]
+async fn poll_wakes_instantly_on_committed_event_after_subscribing() {
+    let harness = Harness::start("poll-wakeup").await;
+    let job = harness.job(JobSpec::new(7001, "build").running()).await;
+    let since = harness.max_event_id().await;
+
+    let poll = spawn_poll(
+        &harness.server,
+        format!("repo={REPO}&run_id=7001&since={since}&wait=30"),
+    )
+    .await;
+
+    let notification = harness.commit_event(job.id, step_failed(1, &["boom"])).await;
+    let published_at = Instant::now();
+    harness.events().await.publish(notification);
+
+    let (body, returned_at) = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("poll must return promptly")
+        .unwrap();
+    assert!(
+        returned_at.duration_since(published_at) < Duration::from_secs(1),
+        "poll should wake on the broadcast, not wait out the deadline"
+    );
+    assert!(!body.timed_out && !body.done && !body.failed);
+    assert_eq!(body.events.len(), 1);
+    let event = &body.events[0];
+    assert_eq!(event.kind, JobEventKind::StepFailed);
+    assert_eq!(event.job_id, job.id);
+    assert_eq!(event.run_id, 7001);
+    assert_eq!(event.step_number, Some(1));
+    assert_eq!(event.error_tail, vec!["boom".to_owned()]);
+    assert_eq!(body.cursor, event.id);
+    assert_eq!(body.summary.jobs.in_progress, 1);
+    assert_eq!(body.outcome(), PollOutcome::Pending);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn poll_resyncs_from_database_when_subscriber_lags() {
+    let harness = Harness::start("poll-lagged").await;
+    let job = harness.job(JobSpec::new(7002, "build").running()).await;
+    let since = harness.max_event_id().await;
+
+    let poll = spawn_poll(
+        &harness.server,
+        format!("repo={REPO}&run_id=7002&since={since}&wait=30"),
+    )
+    .await;
+
+    // The matching event is committed but its notification is lost in a burst that overflows the
+    // 1024-slot channel; the current-thread runtime cannot drain it until the loop finishes...
+    let lost = harness.commit_event(job.id, step_failed(1, &["lost wakeup"])).await;
+    let events = harness.events().await;
+    for sequence in 0..1_100 {
+        events.publish(unrelated_notification(sequence));
+    }
+
+    let (body, _) = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("lagged poll must re-sync instead of waiting out the deadline")
+        .unwrap();
+    assert!(!body.timed_out);
+    assert_eq!(body.events.len(), 1);
+    assert_eq!(body.events[0].sequence, lost.sequence);
+    assert_eq!(body.events[0].error_tail, vec!["lost wakeup".to_owned()]);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn poll_times_out_at_server_capped_wait_ignoring_unrelated_traffic() {
+    let harness = Harness::start_with(
+        "poll-timeout",
+        TestAppOptions {
+            poll_max_wait_seconds: Some(1),
+            ..TestAppOptions::default()
+        },
+    )
+    .await;
+    harness.job(JobSpec::new(7003, "build").running()).await;
+    let since = harness.max_event_id().await;
+
+    let started = Instant::now();
+    let poll = spawn_poll(
+        &harness.server,
+        format!("repo={REPO}&run_id=7003&since={since}&wait=600"),
+    )
+    .await;
+    let events = harness.events().await;
+    for sequence in 0..50 {
+        events.publish(unrelated_notification(sequence));
+    }
+
+    let (body, returned_at) = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("capped poll must return")
+        .unwrap();
+    let elapsed = returned_at.duration_since(started);
+    assert!(
+        elapsed >= Duration::from_millis(950),
+        "returned early after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "wait=600 must be capped to 1s, took {elapsed:?}"
+    );
+    assert!(body.timed_out);
+    assert!(!body.done && !body.failed);
+    assert!(body.events.is_empty());
+    assert_eq!(body.cursor, since);
+    assert_eq!(body.outcome().exit_code(), Some(3));
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn poll_fail_fast_short_circuits_and_done_reports_terminal_runs() {
+    let harness = Harness::start("poll-fail-fast").await;
+    let failed = harness
+        .job(JobSpec::new(7004, "lint").concluded(WorkflowJobConclusion::Failure))
+        .await;
+    harness.job(JobSpec::new(7004, "test").running()).await;
+    harness.commit_event(failed.id, step_failed(2, &["lint error"])).await;
+    let cursor = harness.max_event_id().await;
+
+    let started = Instant::now();
+    let fast: PollResponse = harness
+        .get(&format!(
+            "/api/v1/poll?repo={REPO}&run_id=7004&since={cursor}&wait=30&fail_fast=true"
+        ))
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(2), "fail_fast must not block");
+    assert!(fast.failed && !fast.done && !fast.timed_out);
+    assert_eq!(fast.outcome().exit_code(), Some(1));
+    assert_eq!(fast.summary.jobs.failed, 1);
+    assert_eq!(fast.summary.jobs.in_progress, 1);
+
+    let green_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let green = harness
+        .job(
+            JobSpec::new(7005, "build")
+                .sha(green_sha)
+                .concluded(WorkflowJobConclusion::Success),
+        )
+        .await;
+    harness
+        .commit_event(green.id, PendingJobEvent::job_completed(&green, None))
+        .await;
+    let done: PollResponse = harness
+        .get(&format!("/api/v1/poll?repo={REPO}&sha={green_sha}&wait=30"))
+        .await;
+    assert!(done.done && !done.failed && !done.timed_out);
+    assert_eq!(done.events.len(), 1);
+    assert_eq!(done.outcome(), PollOutcome::Succeeded);
+    assert_eq!(done.summary.runs.len(), 1);
+    assert_eq!(done.summary.runs[0].conclusion, Some(JobConclusion::Success));
+
+    let (status, body) = harness
+        .call(
+            Method::GET,
+            &format!("/api/v1/poll?repo={REPO}&sha=abc&branch=main"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = harness
+        .call(Method::GET, "/api/v1/poll?repo=acme-org/missing&run_id=1", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    harness.finish().await;
 }
 
 #[tokio::test]
