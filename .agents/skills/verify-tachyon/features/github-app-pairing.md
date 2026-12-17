@@ -7,11 +7,13 @@ Control Plane exposes Tailscale-IAP-protected endpoints for inspecting redacted 
 - `gh-status-unconfigured`: `GET /api/v1/github/status` returns `200` with `configured: false` before pairing.
 - `gh-setup-manual-import`: `POST /api/v1/github/setup` validates RSA PEM material, persists envelope-encrypted credentials in `github_apps`, and returns strictly redacted status metadata.
 - `gh-live-hmac-reload`: Immediately after pairing (without restarting), `POST /webhooks/github` accepts payloads signed with the newly paired webhook secret (`200` with `X-GitHub-Event: ping`) and rejects invalid signatures (`401`).
-- `gh-manifest-csrf-start`: `POST /api/v1/github/manifest` auto-populates the webhook URL, persists a server-side CSRF `state_hash` in `github_manifest_states`, and rejects forged callback states (`400`).
+- `gh-manifest-csrf-start`: `POST /api/v1/github/manifest` auto-populates the webhook URL, persists a server-side CSRF `state_hash` + form payload in `github_manifest_states`, returns `launch_url`, and rejects forged callback states (`400`).
+- `gh-manifest-form-launch`: `GET /api/v1/github/manifest/{state}/form` renders an auto-submitting HTML form (`Cache-Control: no-store`, strict CSP) for pending states and rejects forged/expired/consumed states; `tachyon github login --no-open --no-wait` prints the `Launch URL`.
 
 ## How to get to it (user POV)
 
-- Control Plane HTTP: `GET /api/v1/github/status`, `POST /api/v1/github/setup`, `POST /api/v1/github/manifest`, `GET /api/v1/github/manifest/callback`, `POST /api/v1/github/manifest/callback`.
+- Control Plane HTTP: `GET /api/v1/github/status`, `POST /api/v1/github/setup`, `POST /api/v1/github/manifest`, `GET /api/v1/github/manifest/{state}/form`, `GET /api/v1/github/manifest/callback`, `POST /api/v1/github/manifest/callback`.
+- CLI: `tachyon github status`, `tachyon github login [--no-open] [--no-wait] [--wait N]`.
 - Webhook Ingress HTTP: `POST /webhooks/github`.
 - SQLite read-only inspection: `github_apps` and `github_manifest_states` tables.
 
@@ -31,9 +33,9 @@ Preconditions: Launch with `.agents/skills/verify-tachyon/scripts/control-tachyo
 - **Verify live Webhook Ingress HMAC reload without restart (`gh-live-hmac-reload`):**
   Sign `'{"action":"queued"}'` with the newly imported webhook secret via `.agents/skills/verify-tachyon/scripts/control-tachyon sign-webhook --secret "<imported-secret>" '{"action":"queued"}'` and `POST /webhooks/github` with `-H "X-GitHub-Event: ping"`.
   Observable result: HTTP `200` with `{"status":"ignored","event":"ping","reason":"event_unhandled"}` immediately without restarting `tachyon-server`.
-- **Initiate Manifest flow and reject forged CSRF state (`gh-manifest-csrf-start`):**
-  Run `.agents/skills/verify-tachyon/scripts/control-tachyon http control POST /api/v1/github/manifest -H "Tailscale-User-Login: alice@example.com" -H "Host: tachyon.tailnet.ts.net" -H "Content-Type: application/json" --data-raw '{"app_name":"Tachyon Verify"}'`, then call `GET /api/v1/github/manifest/callback?code=fake&state=forged-state` and query `SELECT count(*) FROM github_manifest_states;`.
-  Observable result: Manifest start returns HTTP `200` with `"webhook_url":"https://tachyon.tailnet.ts.net/webhooks/github"` and a 64-char `state`; forged callback returns HTTP `400` (`"code":"invalid_request"`); SQLite shows `1` stored state row.
+- **Initiate Manifest flow, render server-side launch form, and reject forged CSRF state (`gh-manifest-csrf-start`, `gh-manifest-form-launch`):**
+  Run `.agents/skills/verify-tachyon/scripts/control-tachyon http control POST /api/v1/github/manifest -H "Tailscale-User-Login: alice@example.com" -H "Host: tachyon.tailnet.ts.net" -H "Content-Type: application/json" --data-raw '{"app_name":"Tachyon Verify"}'`, then fetch `GET /api/v1/github/manifest/<state>/form`, call `GET /api/v1/github/manifest/forged-state/form`, call `GET /api/v1/github/manifest/callback?code=fake&state=forged-state`, and query `SELECT count(*) FROM github_manifest_states;`.
+  Observable result: Manifest start returns HTTP `200` with `"webhook_url":"https://tachyon.tailnet.ts.net/webhooks/github"`, a 64-char `state`, and `"launch_url":"https://tachyon.tailnet.ts.net/api/v1/github/manifest/<state>/form"`; valid form fetch returns HTTP `200` (`text/html; charset=utf-8`, `Cache-Control: no-store`, `<form id="tachyon-manifest-form" method="post"`); forged form and forged callback both return HTTP `400` (`"code":"invalid_request"`); SQLite shows `1` stored state row.
 
 ## Gotchas
 

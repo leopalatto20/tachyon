@@ -176,11 +176,23 @@ cargo run -p tachyon-cli -- health
 
 ### 5. Pair Your GitHub App, Register Repositories, & Migrate Workflows
 
-```bash
-# Check GitHub App pairing status or pair via Manifest flow (or --manual)
-tachyon github status
-tachyon github login --webhook-url https://<your-webhook-host>/webhooks/github
+First expose your **Webhook Ingress** (`127.0.0.1:8001`) over HTTPS so GitHub can deliver `workflow_job` webhooks (for example with Tailscale Funnel: `tailscale funnel --bg 8001`). Keep the Control Plane (`127.0.0.1:8000`) private on loopback or behind Tailscale Serve.
 
+Then pair your GitHub App:
+
+```bash
+# Check GitHub App pairing status
+tachyon github status
+
+# Start Manifest pairing: opens the server-side Launch URL in your browser and waits for completion
+tachyon github login --webhook-url https://<your-webhook-host>/webhooks/github
+```
+
+`tachyon github login` opens `/api/v1/github/manifest/{state}/form` in your browser, which submits the App manifest to GitHub and redirects back to Tachyon automatically. On a headless server over SSH, pass `--no-open` (or let the CLI detect SSH automatically), open the printed `Launch URL` on your laptop (over Tailscale Serve or `ssh -L 8000:127.0.0.1:8000 <server>`), or import an existing App with `tachyon github login --manual`.
+
+When pairing completes, open the printed **Install App** URL (`https://github.com/apps/<slug>/installations/new`) to install the GitHub App on your repositories, then register a repo and migrate its workflows:
+
+```bash
 # Discover repositories visible to your GitHub App and opt one in
 tachyon repo list --available
 tachyon repo add owner/repo
@@ -190,7 +202,7 @@ tachyon repo doctor --path /path/to/repo
 tachyon repo doctor --path /path/to/repo --fix
 ```
 
-Point your GitHub App's webhook URL at your reverse-proxied Webhook Ingress (`POST /webhooks/github`), push a commit, and follow the run live:
+Push a commit and follow the run live:
 
 ```bash
 tachyon poll --repo owner/repo --branch main
@@ -217,7 +229,7 @@ tachyon version                               # Print CLI version (offline)
 
 # GitHub App pairing
 tachyon github status                         # Inspect paired GitHub App metadata
-tachyon github login [flags]                  # Start/complete Manifest flow or import with --manual
+tachyon github login [--no-open] [--no-wait] [--wait N]  # Open Manifest launch URL & wait for pairing (or --manual)
 
 # Repository management & workflow migration
 tachyon repo list [--available]               # List registered repos (or GitHub App candidates)
@@ -252,8 +264,9 @@ tachyon cache prune [--max-bytes N]           # Expire pending leases, run LRU e
 | `GET` | `/api/v1/version` | Framework version metadata |
 | `GET` | `/api/v1/github/status` | GitHub App pairing status and metadata |
 | `POST` | `/api/v1/github/setup` | Pair a GitHub App using existing credentials |
-| `POST` | `/api/v1/github/manifest` | Initiate GitHub App Manifest creation flow |
-| `GET` / `POST` | `/api/v1/github/manifest/callback` | Complete GitHub App Manifest exchange |
+| `POST` | `/api/v1/github/manifest` | Initiate GitHub App Manifest creation flow (returns `launch_url`) |
+| `GET` | `/api/v1/github/manifest/{state}/form` | Auto-submitting HTML form that POSTs the stored Manifest to GitHub |
+| `GET` / `POST` | `/api/v1/github/manifest/callback` | Complete GitHub App Manifest exchange (HTML confirmation for browsers, JSON for API) |
 | `GET` | `/api/v1/repos` | List registered repositories (`?available=true` reconciles GitHub App installations) |
 | `POST` | `/api/v1/repos` | Register a repository for runner orchestration |
 | `PATCH` | `/api/v1/repos/{id}` | Update repository labels or `max_concurrency` |
