@@ -16,6 +16,7 @@ pub fn routes(route: &mut Router) {
     route.get("/github/status", github_status::show);
     route.post("/github/setup", github_setup::store);
     route.post("/github/manifest", github_manifest::store);
+    route.get("/github/manifest/{state}/form", github_manifest::form);
     route.get("/github/manifest/callback", github_manifest::callback_get);
     route.post("/github/manifest/callback", github_manifest::callback_post);
 

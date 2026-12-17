@@ -119,6 +119,8 @@ pub struct GithubAppManifest {
 pub struct GithubManifestStartResponse {
     pub state: String,
     pub action_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_url: Option<String>,
     pub webhook_url: String,
     pub redirect_url: String,
     pub manifest: GithubAppManifest,

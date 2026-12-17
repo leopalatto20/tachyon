@@ -505,6 +505,55 @@ async fn manifest_flow_enforces_csrf_state_populates_funnel_webhook_is_idempoten
         "/organizations/acme-org/settings/apps/new?state={}",
         started.state
     )));
+    let expected_form_path = format!("/api/v1/github/manifest/{}/form", started.state);
+    assert!(
+        started
+            .launch_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with(&expected_form_path)),
+        "expected launch_url to end with {expected_form_path}, got {:?}",
+        started.launch_url
+    );
+
+    // Server-side auto-submitting form renders escaped action_url and manifest JSON with no-store + CSP.
+    let form_resp = server
+        .client
+        .get(server.control_url(&expected_form_path))
+        .header(TAILSCALE_USER_LOGIN_HEADER, "alice@example.com")
+        .send()
+        .await
+        .expect("manifest form");
+    assert_eq!(form_resp.status(), StatusCode::OK);
+    assert_eq!(
+        form_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        form_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        form_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("form-action"))
+    );
+    let form_html = form_resp.text().await.expect("form html");
+    assert!(form_html.contains("id=\"tachyon-manifest-form\""));
+    assert!(form_html.contains("method=\"post\""));
+    assert!(form_html.contains(&started.action_url));
+    assert!(form_html.contains("Tachyon Prod"));
+
+    // Forged state is rejected by the form endpoint as well.
+    let bad_form = server
+        .client
+        .get(server.control_url("/api/v1/github/manifest/forged-state/form"))
+        .header(TAILSCALE_USER_LOGIN_HEADER, "alice@example.com")
+        .send()
+        .await
+        .expect("bad state form");
+    assert_eq!(bad_form.status(), StatusCode::BAD_REQUEST);
 
     // Tampered/unknown CSRF state is rejected before calling GitHub.
     let bad_state = server
@@ -551,6 +600,38 @@ async fn manifest_flow_enforces_csrf_state_populates_funnel_webhook_is_idempoten
         .expect("replay callback");
     assert_eq!(replay_resp.status(), StatusCode::OK);
     assert_eq!(mock_state.manifest_conversions.load(Ordering::SeqCst), 1);
+
+    // Browser Accept: text/html callback replay renders an HTML confirmation page with Install App link.
+    let html_cb_resp = server
+        .client
+        .get(&cb_url)
+        .header(TAILSCALE_USER_LOGIN_HEADER, "alice@example.com")
+        .header(
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .send()
+        .await
+        .expect("html callback");
+    assert_eq!(html_cb_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_cb_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let html_cb_body = html_cb_resp.text().await.expect("html callback body");
+    assert!(html_cb_body.contains("GitHub App paired"));
+    assert!(html_cb_body.contains("https://github.com/apps/tachyon-manifest-app/installations/new"));
+    assert_eq!(mock_state.manifest_conversions.load(Ordering::SeqCst), 1);
+
+    // Once consumed, the form helper endpoint refuses to re-render the form (409 Conflict).
+    let consumed_form = server
+        .client
+        .get(server.control_url(&expected_form_path))
+        .header(TAILSCALE_USER_LOGIN_HEADER, "alice@example.com")
+        .send()
+        .await
+        .expect("consumed form");
+    assert_eq!(consumed_form.status(), StatusCode::CONFLICT);
 
     // Reusing the consumed state with a different code fails with 409 Conflict.
     let conflict_resp = server

@@ -457,6 +457,7 @@ fn github_status_and_login_manifest_and_manual() {
     let manifest_resp = GithubManifestStartResponse {
         state: "csrf-state-123".to_owned(),
         action_url: "https://github.com/settings/apps/new?state=csrf-state-123".to_owned(),
+        launch_url: Some("https://tachyon.ts.net/api/v1/github/manifest/csrf-state-123/form".to_owned()),
         webhook_url: "https://tachyon.ts.net/webhooks/github".to_owned(),
         redirect_url: "https://tachyon.ts.net/api/v1/github/manifest/callback".to_owned(),
         manifest: GithubAppManifest {

@@ -60,6 +60,8 @@ pub struct GithubManifestState {
     pub id: i64,
     pub state_hash: String,
     pub webhook_url: String,
+    pub action_url: Option<String>,
+    pub manifest_json: Option<String>,
     pub expires_at: Timestamp,
     pub consumed_at: Option<Timestamp>,
     pub conversion_code_hash: Option<String>,

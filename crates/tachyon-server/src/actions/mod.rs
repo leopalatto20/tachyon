@@ -11,6 +11,6 @@ pub use bootstrap_local_node::{
     bootstrap_local_node_with, detect_host_hardware,
 };
 pub use github_pairing::{
-    PairingError, RequestOriginHint, complete_manifest_callback, github_app_status, import_manual_credentials,
-    reload_live_webhook_secret_if_ready, start_manifest_flow,
+    PairingError, PendingManifestForm, RequestOriginHint, complete_manifest_callback, github_app_status,
+    import_manual_credentials, load_pending_manifest_form, reload_live_webhook_secret_if_ready, start_manifest_flow,
 };
