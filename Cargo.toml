@@ -21,7 +21,9 @@ tachyon-shared = { path = "crates/tachyon-shared" }
 assert_cmd = "2.2.2"
 axum = "0.8.9"
 base64 = "0.23.1"
+bollard = "0.22.0"
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
 hex = "0.4.3"
 hmac = "0.13.0"
 http = "1.6.0"
