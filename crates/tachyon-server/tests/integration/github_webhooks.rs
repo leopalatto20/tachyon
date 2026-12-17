@@ -1,7 +1,5 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-mod common;
-
 use app::http::middleware::{GITHUB_SIGNATURE_256_HEADER, sign_github_payload};
 use app::models::{
     GithubInstallation, JobEvent, Repository, RunnerNode, RunnerNodeStatus, WorkflowJob, WorkflowJobConclusion,

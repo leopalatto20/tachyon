@@ -1,7 +1,5 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-mod common;
-
 use std::sync::atomic::Ordering;
 
 use app::http::middleware::TAILSCALE_USER_LOGIN_HEADER;
