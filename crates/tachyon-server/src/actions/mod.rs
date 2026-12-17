@@ -1,4 +1,5 @@
 mod bootstrap_local_node;
+pub mod control_plane;
 pub mod github_pairing;
 pub mod github_webhooks;
 pub mod installations;

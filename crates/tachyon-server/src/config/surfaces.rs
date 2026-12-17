@@ -56,9 +56,19 @@ pub struct SurfacesConfig {
     /// When omitted, a domain-separated key is derived from `APP_KEY`. Missing keys fail closed.
     #[env("TACHYON_CACHE_TOKEN_SECRET")]
     pub cache_token_secret: Option<String>,
+
+    /// Server-side cap (in seconds) on the `wait` deadline of `GET /api/v1/poll` blocking queries.
+    #[env("TACHYON_POLL_MAX_WAIT_SECONDS", default = 60)]
+    pub poll_max_wait_seconds: u64,
 }
 
 impl SurfacesConfig {
+    /// Clamp a client-requested poll `wait` to the configured server cap.
+    #[must_use]
+    pub fn capped_poll_wait(&self, requested_seconds: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(requested_seconds.min(self.poll_max_wait_seconds))
+    }
+
     /// Parse and normalize the configured `Tailscale-User-Login` allowlist.
     #[must_use]
     pub fn normalized_tailscale_allowlist(&self) -> BTreeSet<String> {

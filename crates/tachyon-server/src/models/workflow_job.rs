@@ -3,6 +3,7 @@ use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, mod
 use laravel::prelude::Enum;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use tachyon_shared::{JobConclusion, JobStatus};
 
 use crate::models::{JobEvent, Repository, RunnerSlot};
 
@@ -51,6 +52,33 @@ impl WorkflowJobStatus {
     }
 }
 
+impl From<WorkflowJobStatus> for JobStatus {
+    fn from(value: WorkflowJobStatus) -> Self {
+        match value {
+            WorkflowJobStatus::Queued => Self::Queued,
+            WorkflowJobStatus::InProgress => Self::InProgress,
+            WorkflowJobStatus::Completed => Self::Completed,
+            WorkflowJobStatus::Cancelled => Self::Cancelled,
+            WorkflowJobStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<WorkflowJobConclusion> for JobConclusion {
+    fn from(value: WorkflowJobConclusion) -> Self {
+        match value {
+            WorkflowJobConclusion::Success => Self::Success,
+            WorkflowJobConclusion::Failure => Self::Failure,
+            WorkflowJobConclusion::Cancelled => Self::Cancelled,
+            WorkflowJobConclusion::TimedOut => Self::TimedOut,
+            WorkflowJobConclusion::Skipped => Self::Skipped,
+            WorkflowJobConclusion::Neutral => Self::Neutral,
+            WorkflowJobConclusion::ActionRequired => Self::ActionRequired,
+            WorkflowJobConclusion::Stale => Self::Stale,
+        }
+    }
+}
+
 #[model]
 pub struct WorkflowJob {
     pub id: i64,
@@ -82,6 +110,20 @@ pub struct WorkflowJob {
     pub runner_slot: BelongsTo<Option<RunnerSlot>>,
     #[has_many]
     pub job_events: HasMany<JobEvent>,
+}
+
+impl WorkflowJob {
+    /// Conclusion used for rollups, inferring one from terminal status when GitHub sent none.
+    #[must_use]
+    pub const fn effective_conclusion(&self) -> Option<WorkflowJobConclusion> {
+        match (self.conclusion, self.status) {
+            (Some(conclusion), _) => Some(conclusion),
+            (None, WorkflowJobStatus::Failed) => Some(WorkflowJobConclusion::Failure),
+            (None, WorkflowJobStatus::Cancelled) => Some(WorkflowJobConclusion::Cancelled),
+            (None, WorkflowJobStatus::Completed) => Some(WorkflowJobConclusion::Neutral),
+            (None, WorkflowJobStatus::Queued | WorkflowJobStatus::InProgress) => None,
+        }
+    }
 }
 
 #[factory(WorkflowJob)]

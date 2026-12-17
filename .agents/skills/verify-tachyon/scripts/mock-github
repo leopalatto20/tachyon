@@ -2,8 +2,11 @@
 """Loopback mock of the GitHub REST endpoints Tachyon's repository sync uses.
 
 Serves `POST /app/installations/{id}/access_tokens`, `GET /app/installations`, and
-`GET /installation/repositories` with ETag / If-None-Match revalidation. State lives in a JSON
-fixture file that is re-read on every request, so edit it to simulate renames or removed installs.
+`GET /installation/repositories` with ETag / If-None-Match revalidation, plus
+`POST /repos/{owner}/{repo}/actions/runs/{run_id}/{cancel,rerun,rerun-failed-jobs}` (set
+`"run_action_failures": {"<run_id>": [409, "message"]}` in the fixture to make one fail).
+State lives in a JSON fixture file that is re-read on every request, so edit it to simulate
+renames or removed installs.
 
 Usage:
   mock-github serve --fixture <file.json> --port-file <file>   # prints nothing; writes chosen port
@@ -75,11 +78,18 @@ def make_handler(fixture_path):
                 self._send(200, body, etag)
 
         def do_POST(self):
-            match = re.fullmatch(r"/app/installations/(\d+)/access_tokens", self.path.split("?")[0])
-            if not match:
-                return self._send(404, {"message": "Not Found"})
+            path = self.path.split("?")[0]
             length = int(self.headers.get("Content-Length") or 0)
             self.rfile.read(length)
+            run_action = re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs/(\d+)/(cancel|rerun|rerun-failed-jobs)", path)
+            if run_action:
+                failure = self._fixture().get("run_action_failures", {}).get(run_action.group(1))
+                if failure:
+                    return self._send(failure[0], {"message": failure[1]})
+                return self._send(202 if run_action.group(2) == "cancel" else 201, {})
+            match = re.fullmatch(r"/app/installations/(\d+)/access_tokens", path)
+            if not match:
+                return self._send(404, {"message": "Not Found"})
             expires = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
             self._send(201, {
                 "token": f"ghs_mock_{match.group(1)}_{int(time.time() * 1000)}",

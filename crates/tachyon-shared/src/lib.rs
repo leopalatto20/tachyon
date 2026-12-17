@@ -7,8 +7,10 @@ mod cache;
 mod error;
 mod github;
 mod health;
+mod host;
 mod logs;
 mod repository;
+mod runs;
 
 pub use cache::{CachePruneRequest, CachePruneResponse, CacheStatsResponse};
 pub use error::{ApiErrorCode, ApiErrorResponse};
@@ -18,7 +20,16 @@ pub use github::{
     GithubManifestStartResponse,
 };
 pub use health::{HealthResponse, HealthStatus};
+pub use host::{
+    HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostSaturation, HostStatusResponse, HostUtilization,
+    NodeStatus,
+};
 pub use logs::{
     JobLogLine, JobLogStepSummary, JobLogStreamComplete, JobLogsResponse, LogPruneResponse, LogSource, StepLogStatus,
 };
 pub use repository::{AvailableRepositoryResponse, RegisterRepositoryRequest, RepositoryResponse};
+pub use runs::{
+    CancelOutcome, FailedStepResponse, JobCancelResponse, JobConclusion, JobEventKind, JobEventLevel, JobStatus,
+    PollEvent, PollOutcome, PollResponse, PollSummary, RerunOutcome, RunJobCounts, RunJobResponse, RunListResponse,
+    RunLookupResponse, RunRerunRequest, RunRerunResponse, RunResponse, RunStatus,
+};

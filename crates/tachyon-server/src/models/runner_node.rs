@@ -3,6 +3,7 @@ use laravel::model::{Faker, HasMany, IntoCreate, create, factory, model};
 use laravel::prelude::Enum;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use tachyon_shared::NodeStatus;
 
 use crate::models::RunnerSlot;
 
@@ -12,6 +13,16 @@ pub enum RunnerNodeStatus {
     Online,
     Draining,
     Offline,
+}
+
+impl From<RunnerNodeStatus> for NodeStatus {
+    fn from(value: RunnerNodeStatus) -> Self {
+        match value {
+            RunnerNodeStatus::Online => Self::Online,
+            RunnerNodeStatus::Draining => Self::Draining,
+            RunnerNodeStatus::Offline => Self::Offline,
+        }
+    }
 }
 
 #[model]

@@ -7,7 +7,7 @@ pub mod storage;
 
 pub use blob_http::build_blob_capability_router;
 pub use capability::{BlobCapabilityError, BlobCapabilityScope, BlobCapabilitySigner};
-pub use hits::CacheHitCoalescer;
+pub use hits::{CacheHitCoalescer, CacheLookupCounters};
 pub use protocol::CacheProxyHook;
 pub use service::{CacheService, CacheServiceError, FinalizeResult, JobScope, LookupHit, ReserveOutcome};
 pub use storage::{
