@@ -9,6 +9,12 @@ publish.workspace = true
 # Keep `app` as the library name when renaming the package.
 [lib]
 name = "app"
+doctest = false
+
+[[bin]]
+name = "tachyon-server"
+path = "src/main.rs"
+test = false
 
 [lints]
 workspace = true

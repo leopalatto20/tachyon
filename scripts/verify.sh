@@ -1,26 +1,71 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "==> [1/5] Checking formatting (cargo fmt)"
-cargo fmt --all -- --check
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
 
-echo "==> [2/5] Running Clippy fitness checks (cargo clippy)"
-cargo clippy --workspace --all-targets -- -D warnings
+# Run checks that do not contend on Cargo's target/ build lock concurrently with
+# clippy and test so their latency is completely hidden behind compilation/testing.
+(
+    cargo fmt --all -- --check
+) >"$tmpdir/fmt.log" 2>&1 &
+pid_fmt=$!
 
-echo "==> [3/5] Verifying strict workspace DAG boundaries (server -> shared <- cli)"
-if cargo tree -p tachyon-cli -e normal --prefix none | grep -Eq '^(tachyon-server|laravel-rust) '; then
-    echo "ERROR: tachyon-cli must never depend on tachyon-server or laravel-rust" >&2
+(
+    if cargo tree -q -p tachyon-cli -e normal --prefix none | grep -Eq '^(tachyon-server|laravel-rust) '; then
+        echo "ERROR: tachyon-cli must never depend on tachyon-server or laravel-rust" >&2
+        exit 1
+    fi
+    if cargo tree -q -p tachyon-shared -e normal --prefix none | grep -Eq '^(tachyon-server|tachyon-cli|laravel-rust|axum|tokio|reqwest|rusqlite|tokio-postgres) '; then
+        echo "ERROR: tachyon-shared must remain a pure shared kernel with no web, DB, or async runtime deps" >&2
+        exit 1
+    fi
+) >"$tmpdir/dag.log" 2>&1 &
+pid_dag=$!
+
+(
+    advisory_dir="${CARGO_HOME:-$HOME/.cargo}/advisory-dbs"
+    if [[ -z "${CI:-}" && -z "${VERIFY_ONLINE:-}" ]] && compgen -G "$advisory_dir/advisory-db-*" >/dev/null; then
+        cargo deny --offline check
+    else
+        cargo deny check
+    fi
+) >"$tmpdir/deny.log" 2>&1 &
+pid_deny=$!
+
+# Track failures across both foreground and background lanes without losing output.
+failed=0
+
+echo "==> [1/5] Running Clippy fitness checks (cargo clippy)"
+if ! cargo clippy --workspace --all-targets -- -D warnings; then
+    failed=1
+fi
+
+echo "==> [2/5] Running workspace tests (cargo test)"
+if ! cargo test --workspace; then
+    failed=1
+fi
+
+echo "==> [3/5] Checking formatting (cargo fmt)"
+if ! wait "$pid_fmt"; then
+    failed=1
+fi
+cat "$tmpdir/fmt.log"
+
+echo "==> [4/5] Verifying strict workspace DAG boundaries (server -> shared <- cli)"
+if ! wait "$pid_dag"; then
+    failed=1
+fi
+cat "$tmpdir/dag.log"
+
+echo "==> [5/5] Running dependency & license checks (cargo deny)"
+if ! wait "$pid_deny"; then
+    failed=1
+fi
+cat "$tmpdir/deny.log"
+
+if [[ "$failed" -ne 0 ]]; then
     exit 1
 fi
-if cargo tree -p tachyon-shared -e normal --prefix none | grep -Eq '^(tachyon-server|tachyon-cli|laravel-rust|axum|tokio|reqwest|rusqlite|tokio-postgres) '; then
-    echo "ERROR: tachyon-shared must remain a pure shared kernel with no web, DB, or async runtime deps" >&2
-    exit 1
-fi
-
-echo "==> [4/5] Running dependency & license checks (cargo deny)"
-cargo deny check
-
-echo "==> [5/5] Running workspace tests (cargo test)"
-cargo test --workspace
 
 echo "All verification checks passed."
