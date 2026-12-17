@@ -11,6 +11,7 @@ mod api;
 mod architecture;
 mod black_box_http;
 mod cache_server;
+mod control_plane_api;
 mod database_schema_and_models;
 mod github_credential_broker;
 mod github_webhooks;

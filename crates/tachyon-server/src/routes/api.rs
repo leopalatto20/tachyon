@@ -4,6 +4,7 @@ use tachyon_shared::HealthResponse;
 
 use crate::http::handlers::{
     cache, github_manifest, github_setup, github_status, job_logs, repositories, repository_pauses, repository_resumes,
+    run_lookups, runs,
 };
 
 pub fn routes(route: &mut Router) {
@@ -30,4 +31,7 @@ pub fn routes(route: &mut Router) {
 
     route.get("/jobs/{id}/logs", job_logs::show);
     route.get("/jobs/{id}/logs/stream", job_logs::stream);
+
+    route.get("/runs", runs::index);
+    route.get("/runs/lookup", run_lookups::show);
 }

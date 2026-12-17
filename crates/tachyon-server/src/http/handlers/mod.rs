@@ -6,4 +6,6 @@ pub mod job_logs;
 pub mod repositories;
 pub mod repository_pauses;
 pub mod repository_resumes;
+pub mod run_lookups;
+pub mod runs;
 pub mod welcome;
