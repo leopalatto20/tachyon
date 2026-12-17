@@ -15,13 +15,14 @@ use thiserror::Error;
 use crate::actions::installations::{
     InstallationSnapshot, account_type_from_github, parse_github_timestamp, suspend_installation, upsert_installation,
 };
+use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use crate::jobs::RunJobWorkflow;
 use crate::models::{
     GithubInstallation, JobEventLevel, JobEventType, Repository, RunnerNode, RunnerNodeStatus, WorkflowJob,
     WorkflowJobConclusion, WorkflowJobStatus,
 };
-use crate::services::JobCancellationRegistry;
 use crate::services::github::GitHubCredentialBroker;
+use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification};
 use crate::support::{GitHubInstallationId, trim_non_empty, write_transaction_with_attempts};
 pub use crate::support::{canonical_label, labels_satisfied};
 
@@ -86,13 +87,15 @@ pub async fn ingest_github_webhook(
     body: &[u8],
     broker: &GitHubCredentialBroker,
     cancellations: &JobCancellationRegistry,
+    runtime: &DaemonRuntime,
+    events: &JobEventBroadcaster,
 ) -> Result<WebhookAck, WebhookError> {
     let event = trim_non_empty(event).ok_or(WebhookError::MissingEvent)?;
 
     match event {
         "workflow_job" => {
             let payload: WorkflowJobEvent = parse_payload(event, body)?;
-            ingest_workflow_job(payload, cancellations).await
+            ingest_workflow_job(payload, cancellations, runtime, events).await
         }
         "installation" => {
             let payload: InstallationEvent = parse_payload(event, body)?;
@@ -211,15 +214,21 @@ struct Observation {
     completed_at: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Projection {
     Ignored(&'static str),
-    Projected { workflow_job_id: i64, cancelled: bool },
+    Projected {
+        workflow_job_id: i64,
+        cancelled: bool,
+        events: Vec<JobEventNotification>,
+    },
 }
 
 async fn ingest_workflow_job(
     payload: WorkflowJobEvent,
     cancellations: &JobCancellationRegistry,
+    runtime: &DaemonRuntime,
+    events: &JobEventBroadcaster,
 ) -> Result<WebhookAck, WebhookError> {
     const EVENT: &str = "workflow_job";
     let action = payload.action.as_str();
@@ -236,13 +245,18 @@ async fn ingest_workflow_job(
         return Ok(WebhookAck::ignored(EVENT, Some(action), "repository_not_registered"));
     };
 
-    // Jobs we already track keep projecting so pausing a repository never strands them mid-flight...
+    // Jobs we already track keep projecting so pausing a repository or draining the node never strands them mid-flight.
     let tracked = WorkflowJob::query()
         .filter(WorkflowJob::github_job_id.eq(payload.workflow_job.id))
         .exists()
         .await?;
-    if !tracked && let Some(reason) = admission_refusal(&repository, &payload.workflow_job.labels).await? {
-        return Ok(WebhookAck::ignored(EVENT, Some(action), reason));
+    if !tracked {
+        if runtime.is_draining() {
+            return Ok(WebhookAck::ignored(EVENT, Some(action), "runner_node_unavailable"));
+        }
+        if let Some(reason) = admission_refusal(&repository, &payload.workflow_job.labels).await? {
+            return Ok(WebhookAck::ignored(EVENT, Some(action), reason));
+        }
     }
 
     let projection = write_transaction_with_attempts(PROJECTION_ATTEMPTS, async |_| {
@@ -255,7 +269,9 @@ async fn ingest_workflow_job(
         Projection::Projected {
             workflow_job_id,
             cancelled,
+            events: committed_events,
         } => {
+            events.publish_all(committed_events);
             if cancelled && cancellations.cancel(workflow_job_id) {
                 tracing::info!(workflow_job_id, "signalled cooperative cancellation for workflow job");
             }
@@ -355,12 +371,15 @@ async fn project_workflow_job(
         .first()
         .await?;
 
+    let mut committed_events = Vec::new();
     let workflow_job = match existing {
         Some(existing) => advance_workflow_job(existing, job, observation).await?,
         None => {
             let created = insert_workflow_job(repository.id, job, observation).await?;
             if created.status == WorkflowJobStatus::Queued {
-                record_event(&created, NewEvent::job_queued(&created)).await?;
+                if let Some(event) = record_event(&created, NewEvent::job_queued(&created)).await? {
+                    committed_events.push(event);
+                }
                 RunJobWorkflow {
                     workflow_job_id: created.id,
                 }
@@ -372,24 +391,32 @@ async fn project_workflow_job(
     };
 
     if observation.status.rank() >= WorkflowJobStatus::InProgress.rank() {
-        if let Some(started_at) = workflow_job.started_at {
-            record_event(&workflow_job, NewEvent::job_started(&workflow_job, job, started_at)).await?;
+        if let Some(started_at) = workflow_job.started_at
+            && let Some(event) =
+                record_event(&workflow_job, NewEvent::job_started(&workflow_job, job, started_at)).await?
+        {
+            committed_events.push(event);
         }
         for step in &job.steps {
             for event in NewEvent::for_step(step) {
-                record_event(&workflow_job, event).await?;
+                if let Some(committed) = record_event(&workflow_job, event).await? {
+                    committed_events.push(committed);
+                }
             }
         }
     }
 
-    if observation.status.is_terminal() {
-        record_event(&workflow_job, NewEvent::job_completed(&workflow_job)).await?;
+    if observation.status.is_terminal()
+        && let Some(event) = record_event(&workflow_job, NewEvent::job_completed(&workflow_job)).await?
+    {
+        committed_events.push(event);
     }
 
     Ok(Projection::Projected {
         workflow_job_id: workflow_job.id,
         cancelled: observation.status == WorkflowJobStatus::Cancelled
             && workflow_job.status == WorkflowJobStatus::Cancelled,
+        events: committed_events,
     })
 }
 
@@ -587,34 +614,19 @@ impl NewEvent {
     }
 }
 
-/// Append a projected event once per `(workflow_job_id, dedup_key)`; repeats are silently skipped.
-///
-/// `sequence` is allocated under the transaction's write lock, so it stays gap-free alongside
-/// log-chunk writers that insert without a `dedup_key`...
-async fn record_event(job: &WorkflowJob, event: NewEvent) -> laravel::Result<bool> {
-    let workflow_job_id = job.id;
-    let NewEvent {
-        event_type,
-        level,
-        message,
-        payload,
-        occurred_at,
-        dedup_key,
-    } = event;
-    let payload = Json(payload);
-    let now = laravel::now().timestamp();
-
-    let inserted = db::query!(
-        "INSERT INTO job_events \
-         (workflow_job_id, sequence, event_type, level, message, payload_json, occurred_at, dedup_key, created_at, updated_at) \
-         SELECT {workflow_job_id}, COALESCE(MAX(sequence), 0) + 1, {event_type}, {level}, {message}, {payload}, {occurred_at}, {dedup_key}, {now}, {now} \
-         FROM job_events WHERE workflow_job_id = {workflow_job_id} \
-         ON CONFLICT (workflow_job_id, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING"
+async fn record_event(job: &WorkflowJob, event: NewEvent) -> laravel::Result<Option<JobEventNotification>> {
+    record_dedup_job_event(
+        job.id,
+        PendingJobEvent {
+            event_type: event.event_type,
+            level: event.level,
+            message: event.message,
+            payload: event.payload,
+            occurred_at: event.occurred_at,
+            dedup_key: event.dedup_key,
+        },
     )
-    .insert()
-    .await?;
-
-    Ok(inserted.rows_affected() > 0)
+    .await
 }
 
 fn parse_conclusion(raw: &str) -> Option<WorkflowJobConclusion> {

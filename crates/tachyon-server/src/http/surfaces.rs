@@ -21,8 +21,8 @@ use crate::http::middleware::{
     CacheJobClaims, CacheJobTokenState, CacheJobTokenVerifier, GitHubHmacState, cache_job_token_middleware,
     github_hmac_middleware,
 };
-use crate::services::JobCancellationRegistry;
 use crate::services::github::{GitHubCredentialBroker, LiveWebhookSecret};
+use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster};
 use crate::support::trim_non_empty;
 
 /// GitHub event-type header naming the webhook delivery's payload schema.
@@ -110,6 +110,8 @@ pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
         app: app.clone(),
         broker: (*app.resolve::<GitHubCredentialBroker>().await).clone(),
         cancellations: (*app.resolve::<JobCancellationRegistry>().await).clone(),
+        runtime: (*app.resolve::<DaemonRuntime>().await).clone(),
+        events: (*app.resolve::<JobEventBroadcaster>().await).clone(),
     };
     let webhook = build_webhook_router(webhook_state, hmac_state, surfaces.webhook_max_body_bytes);
     let container = build_container_router(cache_job_token_verifier(app));
@@ -128,6 +130,8 @@ pub struct WebhookState {
     pub app: Application,
     pub broker: GitHubCredentialBroker,
     pub cancellations: JobCancellationRegistry,
+    pub runtime: DaemonRuntime,
+    pub events: JobEventBroadcaster,
 }
 
 /// Build the isolated Webhook Ingress router (`POST /webhooks/github` only; all other methods/paths return `404`).
@@ -304,7 +308,17 @@ async fn github_webhook_handler(State(state): State<WebhookState>, headers: Head
 
     let result = state
         .app
-        .scope(async || ingest_github_webhook(event, &body, &state.broker, &state.cancellations).await)
+        .scope(async || {
+            ingest_github_webhook(
+                event,
+                &body,
+                &state.broker,
+                &state.cancellations,
+                &state.runtime,
+                &state.events,
+            )
+            .await
+        })
         .await;
 
     match result {

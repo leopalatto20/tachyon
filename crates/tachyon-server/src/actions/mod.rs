@@ -2,6 +2,7 @@ mod bootstrap_local_node;
 pub mod github_pairing;
 pub mod github_webhooks;
 pub mod installations;
+pub mod job_events;
 pub mod repositories;
 
 pub use bootstrap_local_node::{

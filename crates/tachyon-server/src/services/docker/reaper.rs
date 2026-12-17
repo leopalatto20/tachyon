@@ -7,9 +7,11 @@ use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use crate::config::docker::DockerConfig;
 use crate::config::runner::RunnerConfig;
-use crate::models::{RunnerNode, RunnerSlot, RunnerSlotStatus, WorkflowJob, WorkflowJobStatus};
+use crate::models::{RunnerNode, RunnerSlot, RunnerSlotStatus, WorkflowJob, WorkflowJobConclusion, WorkflowJobStatus};
+use crate::services::DaemonRuntime;
 use crate::services::docker::driver::{ContainerDriver, DockerDriverError};
 use crate::services::docker::fencing::BootFencer;
 use crate::services::docker::spec::{ContainerId, ManagedContainer};
@@ -52,6 +54,7 @@ pub struct ReapReport {
     pub preserved_active_containers: usize,
     pub reset_slots: Vec<RunnerSlotId>,
     pub preserved_busy_slots: usize,
+    pub reconciled_jobs: Vec<WorkflowJobId>,
 }
 
 /// Errors returned by [`OrphanReaper::reconcile`].
@@ -70,13 +73,15 @@ impl From<laravel::Error> for OrphanReaperError {
     }
 }
 
-/// Crash-safe reconciliation loop that reaps abandoned `managed-by=tachyon` containers and
-/// resets stuck `Busy` `runner_slots` back to `Idle` without clobbering active fenced leases.
+/// Crash-safe reconciliation loop that reaps abandoned `managed-by=tachyon` containers,
+/// resets stuck `Busy` `runner_slots` back to `Idle`, and fails abandoned `in_progress`
+/// `workflow_jobs` without clobbering active fenced leases.
 #[derive(Clone, Debug)]
 pub struct OrphanReaper<D> {
     driver: D,
     fencer: BootFencer,
     options: ReaperOptions,
+    runtime: Option<DaemonRuntime>,
 }
 
 impl<D: ContainerDriver> OrphanReaper<D> {
@@ -86,7 +91,16 @@ impl<D: ContainerDriver> OrphanReaper<D> {
             driver,
             fencer,
             options,
+            runtime: None,
         }
+    }
+
+    /// Attach the shared [`DaemonRuntime`] so post-commit SSE broadcasts and slot-release
+    /// notifications fire when reconciliation cleans up abandoned jobs or slots.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: DaemonRuntime) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     /// Run one reconciliation pass against Docker and the local database.
@@ -126,9 +140,14 @@ impl<D: ContainerDriver> OrphanReaper<D> {
         }
 
         if db_snapshot.tables_ready {
-            self.reconcile_busy_slots(
-                mode,
-                now_unix,
+            reconcile_db_state(
+                ReconcileContext {
+                    mode,
+                    now_unix,
+                    fencer: &self.fencer,
+                    options: &self.options,
+                    runtime: self.runtime.as_ref(),
+                },
                 &db_snapshot,
                 &slots_with_surviving_containers,
                 &mut report,
@@ -171,83 +190,215 @@ impl<D: ContainerDriver> OrphanReaper<D> {
 
         within_launch_grace(container.created_at_unix, now_unix, self.options.launch_grace)
     }
+}
 
-    async fn reconcile_busy_slots(
-        &self,
-        mode: ReaperMode,
-        now_unix: i64,
-        db_snapshot: &DbLeaseSnapshot,
-        slots_with_surviving_containers: &HashSet<RunnerSlotId>,
-        report: &mut ReapReport,
-    ) -> Result<(), OrphanReaperError> {
-        let mut candidate_slot_ids = Vec::new();
-
-        for (slot_id, slot) in &db_snapshot.busy_slots {
-            if slots_with_surviving_containers.contains(slot_id) {
-                report.preserved_busy_slots += 1;
-                continue;
-            }
-
-            if mode == ReaperMode::Periodic && self.slot_in_launch_grace(*slot_id, slot, db_snapshot, now_unix) {
-                report.preserved_busy_slots += 1;
-                continue;
-            }
-
-            candidate_slot_ids.push(*slot_id);
-        }
-
-        if candidate_slot_ids.is_empty() {
-            return Ok(());
-        }
-
-        let fencer = self.fencer.clone();
-        let reset_ids = write_transaction(async move |_| {
-            let mut reset = Vec::new();
-            for slot_id in candidate_slot_ids {
-                // Never clobber a slot that acquired a fresh in-process fenced lease while we were listing Docker.
-                if fencer.active_lease(slot_id).is_some() {
-                    continue;
-                }
-
-                let Some(mut slot) = RunnerSlot::find(slot_id.get()).await? else {
-                    continue;
-                };
-                if slot.status != RunnerSlotStatus::Busy {
-                    continue;
-                }
-
-                update!(slot {
-                    status: RunnerSlotStatus::Idle,
-                })
-                .await?;
-                reset.push(slot_id);
-            }
-            Ok(reset)
-        })
+/// Run a DB-only boot reconciliation pass when Docker is unavailable at startup so stuck `Busy`
+/// slots and abandoned `in_progress` jobs from a prior crash still recover cleanly.
+pub async fn reconcile_abandoned_db_state(
+    fencer: &BootFencer,
+    options: &ReaperOptions,
+    runtime: Option<&DaemonRuntime>,
+) -> Result<ReapReport, OrphanReaperError> {
+    let now_unix = current_unix_timestamp();
+    let db_snapshot = load_db_lease_snapshot(&options.node_key).await?;
+    let mut report = ReapReport::default();
+    if db_snapshot.tables_ready {
+        let empty_containers = HashSet::new();
+        reconcile_db_state(
+            ReconcileContext {
+                mode: ReaperMode::Boot,
+                now_unix,
+                fencer,
+                options,
+                runtime,
+            },
+            &db_snapshot,
+            &empty_containers,
+            &mut report,
+        )
         .await?;
-
-        report.reset_slots = reset_ids;
-        Ok(())
     }
+    Ok(report)
+}
 
-    fn slot_in_launch_grace(
-        &self,
-        slot_id: RunnerSlotId,
-        slot: &RunnerSlot,
-        db_snapshot: &DbLeaseSnapshot,
-        now_unix: i64,
-    ) -> bool {
-        if !db_snapshot.slot_has_active_job(slot_id) {
-            return false;
+struct ReconcileContext<'a> {
+    mode: ReaperMode,
+    now_unix: i64,
+    fencer: &'a BootFencer,
+    options: &'a ReaperOptions,
+    runtime: Option<&'a DaemonRuntime>,
+}
+
+async fn reconcile_db_state(
+    ctx: ReconcileContext<'_>,
+    db_snapshot: &DbLeaseSnapshot,
+    slots_with_surviving_containers: &HashSet<RunnerSlotId>,
+    report: &mut ReapReport,
+) -> Result<(), OrphanReaperError> {
+    let ReconcileContext {
+        mode,
+        now_unix,
+        fencer,
+        options,
+        runtime,
+    } = ctx;
+    let mut candidate_slot_ids = Vec::new();
+    let mut preserved_slots: HashSet<RunnerSlotId> = slots_with_surviving_containers.clone();
+
+    for (slot_id, slot) in &db_snapshot.busy_slots {
+        if slots_with_surviving_containers.contains(slot_id) {
+            report.preserved_busy_slots += 1;
+            continue;
         }
 
-        if self.fencer.active_lease(slot_id).is_some() {
-            return true;
+        if mode == ReaperMode::Periodic && slot_in_launch_grace(fencer, options, *slot_id, slot, db_snapshot, now_unix)
+        {
+            report.preserved_busy_slots += 1;
+            preserved_slots.insert(*slot_id);
+            continue;
         }
 
-        let slot_unix = slot.last_active_at.map(|ts| ts.as_second());
-        within_launch_grace(slot_unix, now_unix, self.options.launch_grace)
+        candidate_slot_ids.push(*slot_id);
     }
+
+    let mut candidate_jobs: Vec<(WorkflowJobId, Option<RunnerSlotId>)> = Vec::new();
+    for job in &db_snapshot.in_progress_jobs {
+        let job_id = WorkflowJobId::new(job.id);
+        let slot_id = job.runner_slot_id.map(RunnerSlotId::new);
+
+        if let Some(slot_id) = slot_id {
+            if preserved_slots.contains(&slot_id) {
+                continue;
+            }
+            if fencer.active_lease(slot_id).is_some_and(|lease| lease.job_id == job_id) {
+                continue;
+            }
+        }
+
+        if mode == ReaperMode::Periodic {
+            let started_unix = job.started_at.map(|ts| ts.as_second());
+            if within_launch_grace(started_unix, now_unix, options.launch_grace) {
+                continue;
+            }
+        }
+
+        candidate_jobs.push((job_id, slot_id));
+    }
+
+    if candidate_slot_ids.is_empty() && candidate_jobs.is_empty() {
+        return Ok(());
+    }
+
+    let fencer = fencer.clone();
+    let reason = match mode {
+        ReaperMode::Boot => "reconciled abandoned in-progress job after daemon restart",
+        ReaperMode::Periodic => "reconciled abandoned in-progress job with no running container",
+    };
+
+    let (reset_ids, reconciled_job_ids, committed_events) = write_transaction(async move |_| {
+        let now = laravel::now().timestamp();
+        let mut reset = Vec::new();
+        let mut reconciled_jobs = Vec::new();
+        let mut events = Vec::new();
+
+        for (job_id, expected_slot) in candidate_jobs {
+            if let Some(slot_id) = expected_slot
+                && fencer.active_lease(slot_id).is_some_and(|lease| lease.job_id == job_id)
+            {
+                continue;
+            }
+
+            let Some(mut job) = WorkflowJob::find(job_id.get()).await? else {
+                continue;
+            };
+            if job.status != WorkflowJobStatus::InProgress {
+                continue;
+            }
+            if let Some(actual_slot) = job.runner_slot_id.map(RunnerSlotId::new)
+                && fencer
+                    .active_lease(actual_slot)
+                    .is_some_and(|lease| lease.job_id == job_id)
+            {
+                continue;
+            }
+
+            let duration_ms = job
+                .started_at
+                .map(|started| now.as_millisecond().saturating_sub(started.as_millisecond()).max(0))
+                .unwrap_or(0);
+
+            update!(job {
+                status: WorkflowJobStatus::Failed,
+                conclusion: Some(WorkflowJobConclusion::Failure),
+                completed_at: Some(now),
+                duration_ms: Some(duration_ms),
+            })
+            .await?;
+
+            if let Some(event) =
+                record_dedup_job_event(job.id, PendingJobEvent::job_completed(&job, Some(reason))).await?
+            {
+                events.push(event);
+            }
+            reconciled_jobs.push(job_id);
+        }
+
+        for slot_id in candidate_slot_ids {
+            // Never clobber a slot that acquired a fresh in-process fenced lease while we were listing Docker.
+            if fencer.active_lease(slot_id).is_some() {
+                continue;
+            }
+
+            let Some(mut slot) = RunnerSlot::find(slot_id.get()).await? else {
+                continue;
+            };
+            if slot.status != RunnerSlotStatus::Busy {
+                continue;
+            }
+
+            update!(slot {
+                status: RunnerSlotStatus::Idle,
+                fencing_token: None::<String>,
+            })
+            .await?;
+            reset.push(slot_id);
+        }
+
+        Ok((reset, reconciled_jobs, events))
+    })
+    .await?;
+
+    // Only after commit: publish reconciled completion events and wake slot waiters.
+    if let Some(runtime) = runtime {
+        runtime.events().publish_all(committed_events);
+        if !reset_ids.is_empty() {
+            runtime.slot_notifier().notify_slot_released();
+        }
+    }
+
+    report.reset_slots = reset_ids;
+    report.reconciled_jobs = reconciled_job_ids;
+    Ok(())
+}
+
+fn slot_in_launch_grace(
+    fencer: &BootFencer,
+    options: &ReaperOptions,
+    slot_id: RunnerSlotId,
+    slot: &RunnerSlot,
+    db_snapshot: &DbLeaseSnapshot,
+    now_unix: i64,
+) -> bool {
+    if !db_snapshot.slot_has_active_job(slot_id) {
+        return false;
+    }
+
+    if fencer.active_lease(slot_id).is_some() {
+        return true;
+    }
+
+    let slot_unix = slot.last_active_at.map(|ts| ts.as_second());
+    within_launch_grace(slot_unix, now_unix, options.launch_grace)
 }
 
 /// Spawn the background periodic Orphan Reaper loop (default 60s) until `shutdown` is cancelled.
@@ -274,11 +425,15 @@ where
                 _ = ticker.tick() => {
                     match reaper.reconcile(ReaperMode::Periodic).await {
                         Ok(report) => {
-                            if !report.removed_containers.is_empty() || !report.reset_slots.is_empty() {
+                            if !report.removed_containers.is_empty()
+                                || !report.reset_slots.is_empty()
+                                || !report.reconciled_jobs.is_empty()
+                            {
                                 tracing::info!(
                                     inspected = report.inspected_containers,
                                     removed_containers = report.removed_containers.len(),
                                     reset_slots = report.reset_slots.len(),
+                                    reconciled_jobs = report.reconciled_jobs.len(),
                                     preserved_containers = report.preserved_active_containers,
                                     preserved_busy_slots = report.preserved_busy_slots,
                                     "Orphan Reaper periodic pass cleaned abandoned resources"
@@ -310,6 +465,7 @@ pub async fn run_boot_reconciliation<D: ContainerDriver>(
         inspected = report.inspected_containers,
         removed_containers = report.removed_containers.len(),
         reset_slots = report.reset_slots.len(),
+        reconciled_jobs = report.reconciled_jobs.len(),
         preserved_containers = report.preserved_active_containers,
         preserved_busy_slots = report.preserved_busy_slots,
         "Completed boot-time Orphan Reaper reconciliation"
@@ -321,6 +477,7 @@ struct DbLeaseSnapshot {
     tables_ready: bool,
     busy_slots: HashMap<RunnerSlotId, RunnerSlot>,
     active_jobs_by_slot: HashMap<RunnerSlotId, HashSet<WorkflowJobId>>,
+    in_progress_jobs: Vec<WorkflowJob>,
 }
 
 impl DbLeaseSnapshot {
@@ -349,6 +506,7 @@ async fn load_db_lease_snapshot(node_key: &str) -> laravel::Result<DbLeaseSnapsh
             tables_ready: false,
             busy_slots: HashMap::new(),
             active_jobs_by_slot: HashMap::new(),
+            in_progress_jobs: Vec::new(),
         });
     }
 
@@ -384,6 +542,7 @@ async fn load_db_lease_snapshot(node_key: &str) -> laravel::Result<DbLeaseSnapsh
     }
 
     let mut active_jobs_by_slot: HashMap<RunnerSlotId, HashSet<WorkflowJobId>> = HashMap::new();
+    let mut in_progress_jobs = Vec::new();
     if !local_slot_ids.is_empty() {
         let active_jobs = WorkflowJob::query()
             .filter(
@@ -394,14 +553,20 @@ async fn load_db_lease_snapshot(node_key: &str) -> laravel::Result<DbLeaseSnapsh
             .await?;
 
         for job in active_jobs {
-            if let Some(raw_slot_id) = job.runner_slot_id {
-                let slot_id = RunnerSlotId::new(raw_slot_id);
-                if local_slot_ids.contains(&slot_id) {
-                    active_jobs_by_slot
-                        .entry(slot_id)
-                        .or_default()
-                        .insert(WorkflowJobId::new(job.id));
-                }
+            let belongs_to_local_slot = job
+                .runner_slot_id
+                .map(RunnerSlotId::new)
+                .is_some_and(|slot_id| local_slot_ids.contains(&slot_id));
+            if let Some(raw_slot_id) = job.runner_slot_id
+                && belongs_to_local_slot
+            {
+                active_jobs_by_slot
+                    .entry(RunnerSlotId::new(raw_slot_id))
+                    .or_default()
+                    .insert(WorkflowJobId::new(job.id));
+            }
+            if job.status == WorkflowJobStatus::InProgress && (belongs_to_local_slot || job.runner_slot_id.is_none()) {
+                in_progress_jobs.push(job);
             }
         }
     }
@@ -410,6 +575,7 @@ async fn load_db_lease_snapshot(node_key: &str) -> laravel::Result<DbLeaseSnapsh
         tables_ready: true,
         busy_slots,
         active_jobs_by_slot,
+        in_progress_jobs,
     })
 }
 

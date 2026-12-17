@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bollard::errors::Error as BollardError;
@@ -10,6 +11,7 @@ use bollard::query_parameters::{
 };
 use bollard::{API_DEFAULT_VERSION, Docker};
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -96,6 +98,147 @@ pub trait ContainerDriver: Send + Sync {
 
     /// List all `managed-by=tachyon` containers (`all: true`, including `created`, `exited`, and `dead`).
     fn list_managed(&self) -> impl Future<Output = Result<Vec<ManagedContainer>, DockerDriverError>> + Send;
+}
+
+/// Object-safe adapter over [`ContainerDriver`] enabling runtime dependency injection in
+/// `RunJobWorkflow`, `OrphanReaper`, and black-box daemon tests without a live Docker daemon.
+pub trait DynContainerDriver: Send + Sync {
+    fn dyn_create<'a>(&'a self, spec: &'a ContainerSpec) -> BoxFuture<'a, Result<ContainerId, DockerDriverError>>;
+    fn dyn_start<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<(), DockerDriverError>>;
+    fn dyn_wait<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<ContainerExit, DockerDriverError>>;
+    fn dyn_stop<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        grace_period: Duration,
+    ) -> BoxFuture<'a, Result<StopOutcome, DockerDriverError>>;
+    fn dyn_remove<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<(), DockerDriverError>>;
+    fn dyn_list_managed(&self) -> BoxFuture<'_, Result<Vec<ManagedContainer>, DockerDriverError>>;
+}
+
+impl<D: ContainerDriver + 'static> DynContainerDriver for D {
+    fn dyn_create<'a>(&'a self, spec: &'a ContainerSpec) -> BoxFuture<'a, Result<ContainerId, DockerDriverError>> {
+        Box::pin(ContainerDriver::create(self, spec))
+    }
+
+    fn dyn_start<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<(), DockerDriverError>> {
+        Box::pin(ContainerDriver::start(self, id))
+    }
+
+    fn dyn_wait<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<ContainerExit, DockerDriverError>> {
+        Box::pin(ContainerDriver::wait(self, id))
+    }
+
+    fn dyn_stop<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        grace_period: Duration,
+    ) -> BoxFuture<'a, Result<StopOutcome, DockerDriverError>> {
+        Box::pin(ContainerDriver::stop(self, id, grace_period))
+    }
+
+    fn dyn_remove<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<(), DockerDriverError>> {
+        Box::pin(ContainerDriver::remove(self, id))
+    }
+
+    fn dyn_list_managed(&self) -> BoxFuture<'_, Result<Vec<ManagedContainer>, DockerDriverError>> {
+        Box::pin(ContainerDriver::list_managed(self))
+    }
+}
+
+/// Cloneable, type-erased [`ContainerDriver`] handle.
+#[derive(Clone)]
+pub struct SharedContainerDriver {
+    inner: Arc<dyn DynContainerDriver>,
+}
+
+impl SharedContainerDriver {
+    #[must_use]
+    pub fn new<D: ContainerDriver + 'static>(driver: D) -> Self {
+        Self {
+            inner: Arc::new(driver),
+        }
+    }
+}
+
+impl ContainerDriver for SharedContainerDriver {
+    async fn create(&self, spec: &ContainerSpec) -> Result<ContainerId, DockerDriverError> {
+        self.inner.dyn_create(spec).await
+    }
+
+    async fn start(&self, id: &ContainerId) -> Result<(), DockerDriverError> {
+        self.inner.dyn_start(id).await
+    }
+
+    async fn wait(&self, id: &ContainerId) -> Result<ContainerExit, DockerDriverError> {
+        self.inner.dyn_wait(id).await
+    }
+
+    async fn stop(&self, id: &ContainerId, grace_period: Duration) -> Result<StopOutcome, DockerDriverError> {
+        self.inner.dyn_stop(id, grace_period).await
+    }
+
+    async fn remove(&self, id: &ContainerId) -> Result<(), DockerDriverError> {
+        self.inner.dyn_remove(id).await
+    }
+
+    async fn list_managed(&self) -> Result<Vec<ManagedContainer>, DockerDriverError> {
+        self.inner.dyn_list_managed().await
+    }
+}
+
+/// Container-driver registry held in the DI container so `RunJobWorkflow` and `OrphanReaper`
+/// share either the live [`BollardContainerDriver`] or an injected test double.
+#[derive(Clone, Default)]
+pub struct JobContainerDriver {
+    driver: Arc<RwLock<Option<SharedContainerDriver>>>,
+}
+
+impl JobContainerDriver {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_driver<D: ContainerDriver + 'static>(driver: D) -> Self {
+        Self {
+            driver: Arc::new(RwLock::new(Some(SharedContainerDriver::new(driver)))),
+        }
+    }
+
+    /// Replace or install the active container driver (used by `serve` and tests).
+    pub fn set<D: ContainerDriver + 'static>(&self, driver: D) {
+        let mut guard = self.driver.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(SharedContainerDriver::new(driver));
+    }
+
+    /// Return the installed driver, or lazily connect to the local Docker daemon via `DockerConfig`.
+    pub fn resolve_or_connect(&self, config: &DockerConfig) -> Result<SharedContainerDriver, DockerDriverError> {
+        if let Some(existing) = self
+            .driver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(existing);
+        }
+
+        let connected = SharedContainerDriver::new(BollardContainerDriver::connect_from_config(config)?);
+        let mut guard = self.driver.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.clone() {
+            return Ok(existing);
+        }
+        *guard = Some(connected.clone());
+        Ok(connected)
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Option<SharedContainerDriver> {
+        self.driver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// Local Docker Engine task driver backed by [`bollard::Docker`].

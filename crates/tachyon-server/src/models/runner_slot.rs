@@ -22,6 +22,7 @@ pub struct RunnerSlot {
     pub name: String,
     #[default]
     pub status: RunnerSlotStatus,
+    pub fencing_token: Option<String>,
     pub last_active_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

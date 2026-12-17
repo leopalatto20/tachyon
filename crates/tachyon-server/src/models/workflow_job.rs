@@ -72,6 +72,7 @@ pub struct WorkflowJob {
     pub queued_at: Option<Timestamp>,
     pub started_at: Option<Timestamp>,
     pub completed_at: Option<Timestamp>,
+    pub duration_ms: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 

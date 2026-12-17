@@ -3,21 +3,13 @@ use std::net::{Ipv4Addr, SocketAddr};
 use laravel::Application;
 use laravel::console::{Console, clap};
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 
-use crate::config::docker::DockerConfig;
-use crate::config::runner::RunnerConfig;
 use crate::config::surfaces::SurfacesConfig;
-use crate::http::surfaces::{
-    BoundListeners, bind_container_listener, bind_loopback_listener, build_surface_routers, serve_surfaces_with_grace,
-};
-use crate::services::BootFencer;
-use crate::services::docker::{
-    BollardContainerDriver, OrphanReaper, ReaperOptions, run_boot_reconciliation, spawn_periodic_reaper,
-    stop_reaper_task,
-};
+use crate::http::surfaces::{BoundListeners, bind_container_listener, bind_loopback_listener, build_surface_routers};
+use crate::services::{DaemonOptions, run_supervised_daemon};
 
-/// Serve Tachyon's three isolated trust-zone HTTP surfaces in a single process.
+/// Serve Tachyon's three isolated trust-zone HTTP surfaces, embedded queue worker pool,
+/// scheduler, and `OrphanReaper` in a single supervised daemon process.
 #[derive(clap::Parser)]
 #[command(name = "serve")]
 pub struct Serve {
@@ -47,9 +39,6 @@ impl Serve {
     async fn handle(self, app: &Application, console: &mut Console) -> laravel::Result<u8> {
         app.boot().await?;
 
-        let reaper_shutdown = CancellationToken::new();
-        let reaper_handle = start_orphan_reaper(app, reaper_shutdown.clone()).await;
-
         let surfaces = app.config().section::<SurfacesConfig>();
 
         let control_host = self.host.unwrap_or_else(|| surfaces.control_plane_host.clone());
@@ -69,50 +58,16 @@ impl Serve {
         };
         let addrs = listeners.local_addrs()?;
         let routers = build_surface_routers(app).await;
-        let shutdown_grace = Some(*app.config().server.shutdown_timeout);
+        let options = DaemonOptions::from_app(app);
 
         console.info(format!(
             "Tachyon surfaces running: control_plane=http://{}, webhook=http://{}, container=http://{}",
             addrs.control_plane, addrs.webhook, addrs.container
         ));
 
-        let serve_result = serve_surfaces_with_grace(listeners, routers, os_shutdown_signal(), shutdown_grace).await;
-
-        if let Some(handle) = reaper_handle {
-            stop_reaper_task(reaper_shutdown, handle).await;
-        }
-
-        serve_result?;
+        run_supervised_daemon(app, listeners, routers, os_shutdown_signal(), options).await?;
         Ok(0)
     }
-}
-
-async fn start_orphan_reaper(app: &Application, shutdown: CancellationToken) -> Option<tokio::task::JoinHandle<()>> {
-    let docker_config = app.config().section::<DockerConfig>();
-    let runner_config = app.config().section::<RunnerConfig>();
-
-    let driver = match BollardContainerDriver::connect_from_config(docker_config) {
-        Ok(driver) => driver,
-        Err(err) => {
-            tracing::warn!(error = %err, "Docker client unavailable at startup; skipping Orphan Reaper");
-            return None;
-        }
-    };
-
-    if let Err(err) = driver.ping().await {
-        tracing::warn!(error = %err, "Docker daemon unreachable at startup; skipping Orphan Reaper");
-        return None;
-    }
-
-    let fencer = (*app.resolve::<BootFencer>().await).clone();
-    let options = ReaperOptions::from_config(runner_config, docker_config);
-    let reaper = OrphanReaper::new(driver, fencer, options);
-
-    if let Err(err) = run_boot_reconciliation(&reaper).await {
-        tracing::warn!(error = %err, "Boot-time Orphan Reaper pass failed");
-    }
-
-    Some(spawn_periodic_reaper(reaper, docker_config.reaper_interval(), shutdown))
 }
 
 async fn os_shutdown_signal() {
