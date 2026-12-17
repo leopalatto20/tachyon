@@ -9,7 +9,9 @@ use crate::http::middleware::{HandleInertiaRequests, tailscale_auth};
 use crate::models::User;
 use crate::routes;
 use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
-use crate::services::{BootFencer, JobCancellationRegistry};
+use crate::services::{
+    BootFencer, DaemonRuntime, JobCancellationRegistry, JobContainerDriver, JobEventBroadcaster, SlotReleaseNotifier,
+};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -18,9 +20,16 @@ pub fn configure() -> ApplicationBuilder {
         .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
         .with_services(|app| {
+            let events = JobEventBroadcaster::new();
+            let slot_notifier = SlotReleaseNotifier::new();
+            let runtime = DaemonRuntime::with_channels(events.clone(), slot_notifier.clone());
             app.instance(LiveWebhookSecret::new());
             app.instance(JobCancellationRegistry::new());
             app.instance(BootFencer::new());
+            app.instance(events);
+            app.instance(slot_notifier);
+            app.instance(runtime);
+            app.instance(JobContainerDriver::new());
             app.singleton(async |app| {
                 let github_config = app.config().section::<GitHubConfig>();
                 let client = GitHubClient::new(
