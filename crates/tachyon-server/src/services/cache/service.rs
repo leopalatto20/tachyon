@@ -17,7 +17,7 @@ use crate::config::surfaces::SurfacesConfig;
 use crate::models::{CacheCompression, CacheEntry, CacheEntryStatus, WorkflowJob};
 use crate::services::DaemonRuntime;
 use crate::services::cache::capability::{BlobCapabilityError, BlobCapabilityScope, BlobCapabilitySigner};
-use crate::services::cache::hits::CacheHitCoalescer;
+use crate::services::cache::hits::{CacheHitCoalescer, CacheLookupCounters};
 use crate::services::cache::storage::{CacheStorage, CacheStorageError};
 use crate::support::{trim_non_empty, write_transaction};
 
@@ -94,6 +94,7 @@ pub struct CacheService {
     storage: CacheStorage,
     signer: BlobCapabilitySigner,
     hits: CacheHitCoalescer,
+    lookups: CacheLookupCounters,
 }
 
 impl CacheService {
@@ -116,6 +117,7 @@ impl CacheService {
             storage: CacheStorage::new(cache_root),
             signer: BlobCapabilitySigner::from_secret_material(secret_material),
             hits: CacheHitCoalescer::default(),
+            lookups: CacheLookupCounters::default(),
         }
     }
 
@@ -158,6 +160,11 @@ impl CacheService {
     #[must_use]
     pub fn hits(&self) -> &CacheHitCoalescer {
         &self.hits
+    }
+
+    #[must_use]
+    pub fn lookups(&self) -> &CacheLookupCounters {
+        &self.lookups
     }
 
     #[must_use]
@@ -478,6 +485,7 @@ impl CacheService {
         }
 
         let Some(entry) = matched else {
+            self.lookups.record_miss();
             return Ok(None);
         };
 
@@ -488,10 +496,12 @@ impl CacheService {
                 storage_path = %entry.storage_path,
                 "committed cache entry missing backing blob on disk; returning cache miss"
             );
+            self.lookups.record_miss();
             return Ok(None);
         }
 
         let signed_download_url = self.mint_capability_url(entry.id, BlobCapabilityScope::Read)?;
+        self.lookups.record_hit();
 
         // Coalesce hit_count and last_accessed_at updates to avoid SQLite write-lock contention.
         if self.hits.record_hit(entry.id, current_unix_timestamp())
