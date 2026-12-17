@@ -7,7 +7,7 @@ description: "Live end-to-end verification skill for Tachyon — drives the thre
 
 Tachyon runs two workspace binaries (`tachyon-server` and `tachyon`) over four user-facing surfaces:
 
-1. **Control Plane** (`127.0.0.1:<control_port>`, default `8000`) — Tailscale-IAP-protected JSON API (`/api/v1/health`, `/api/v1/version`, `/api/v1/github/*`, `/api/v1/repos`), Laravel health (`/up`), and Inertia/React UI (`/`).
+1. **Control Plane** (`127.0.0.1:<control_port>`, default `8000`) — Tailscale-IAP-protected JSON API (`/api/v1/health`, `/api/v1/version`, `/api/v1/github/*`, `/api/v1/repos`, `/api/v1/poll`, `/api/v1/runs*`, `/api/v1/jobs/*`, `/api/v1/host/*`), Laravel health (`/up`), and Inertia/React UI (`/`).
 2. **Webhook Ingress** (`127.0.0.1:<webhook_port>`, default `8001`) — GitHub HMAC-SHA256 webhook endpoint (`POST /webhooks/github` only; all other routes return `404`) that projects `workflow_job` and installation events into SQLite.
 3. **Container Ingress** (`127.0.0.1:<cache_port>` during verification; prefers `172.17.0.1` in production, default `8002`) — `CacheJobToken`-protected job-container endpoint (`GET /v1/cache/health` only; all other routes return `404`).
 4. **CLI (`tachyon`)** — `tachyon version [--json]` and `tachyon health --url <url> [--json]`.
@@ -131,7 +131,7 @@ Tear down every instance you launched, including after failed runs:
 | Helper | Purpose | Invocation |
 | --- | --- | --- |
 | [`scripts/control-tachyon`](scripts/control-tachyon) | Lifecycle, health check, HTTP/CLI/DB driving, webhook HMAC signing, and `CacheJobToken` minting | `.agents/skills/verify-tachyon/scripts/control-tachyon <launch\|doctor\|env\|http\|sign-webhook\|mint-cache-token\|cli\|db\|cleanup>` |
-| [`scripts/mock-github`](scripts/mock-github) | Loopback GitHub REST mock (installation tokens, `ETag`-revalidated installation and repository listings) driven by an editable JSON fixture; logs each request to `<fixture>.log` | `.agents/skills/verify-tachyon/scripts/mock-github <init-fixture <file>\|serve --fixture <file> --port-file <file>>` |
+| [`scripts/mock-github`](scripts/mock-github) | Loopback GitHub REST mock (installation tokens, `ETag`-revalidated installation and repository listings, workflow run cancel/rerun) driven by an editable JSON fixture; logs each request to `<fixture>.log` | `.agents/skills/verify-tachyon/scripts/mock-github <init-fixture <file>\|serve --fixture <file> --port-file <file>>` |
 
 Subcommand quick reference:
 - `launch [--run-id <id>] [--allowed-logins <csv>] [--dev-bypass] [--local-slots <n>] [--webhook-max-bytes <n>] [--no-webhook-secret] [--no-cache-secret] [--github-api-url <url>]`
