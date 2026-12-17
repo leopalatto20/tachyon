@@ -16,7 +16,9 @@ use crate::commands::cache::CacheCommand;
 use crate::commands::github::GithubCommand;
 use crate::commands::host::HostCommand;
 use crate::commands::logs::LogsArgs;
+use crate::commands::poll::PollArgs;
 use crate::commands::repo::RepoCommand;
+use crate::commands::runs::RunsCommand;
 use crate::config::{CliEnv, ServerUrl, resolve_host, save_host_atomically};
 use crate::error::{CliError, EXIT_SUCCESS};
 use crate::output::{OutputStyle, Tone, write_json};
@@ -61,6 +63,15 @@ pub enum Command {
     Repo {
         #[command(subcommand)]
         command: RepoCommand,
+    },
+
+    /// Watch workflow runs with a client-side blocking query loop (exit codes: 0=ok, 1=failed, 3=timeout).
+    Poll(PollArgs),
+
+    /// Inspect, cancel, or re-run workflow runs and jobs.
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
     },
 
     /// Fetch step-indexed NVMe job logs or follow live logs over resumable SSE (`--follow`).
@@ -165,6 +176,15 @@ pub async fn run(cli: Cli, env: &CliEnv, style: OutputStyle, out: &mut impl Writ
         Command::Repo { command } => {
             let client = build_configured_client(cli.host.as_deref(), env)?;
             commands::repo::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Poll(args) => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::poll::run(args, &client, style, out).await
+        }
+        Command::Runs { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::runs::run(command, &client, style, out).await?;
             Ok(EXIT_SUCCESS)
         }
         Command::Logs(args) => {
