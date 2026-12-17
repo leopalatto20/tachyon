@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod driver;
 pub mod fencing;
+pub mod reaper;
 pub mod spec;
 
 pub use cache::{CacheSharingMode, TargetPlatform, WarmCacheKind, WarmCacheLayout, WarmCacheMount};
@@ -11,6 +12,10 @@ pub use driver::{
 pub use fencing::{
     ActiveLease, BootFencer, ContainerLabels, FencingToken, LABEL_FENCING_TOKEN, LABEL_JOB_ID, LABEL_MANAGED_BY,
     LABEL_NODE_KEY, LABEL_SLOT_ID, MANAGED_BY_VALUE, ParsedContainerLabels,
+};
+pub use reaper::{
+    OrphanReaper, OrphanReaperError, ReapReport, ReaperMode, ReaperOptions, run_boot_reconciliation,
+    spawn_periodic_reaper, stop_reaper_task,
 };
 pub use spec::{
     CONTAINER_DOCKER_SOCKET_PATH, ContainerExit, ContainerId, ContainerSpec, ContainerState, DockerCapability,
