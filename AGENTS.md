@@ -12,6 +12,15 @@ tachyon-server  ──▶  tachyon-shared  ◀──  tachyon-cli (bin: `tachyon
 - `crates/tachyon-server` — Full-stack **Laravel for Rust** (`laravel-rust 0.x`) server. Follow its native conventions (see `crates/tachyon-server/AGENTS.md` and `crates/tachyon-server/.agents/skills/`).
 - `crates/tachyon-cli` — CLI binary (`tachyon`) that talks to the server over HTTP using `tachyon-shared` DTOs. **Never** depends on `tachyon-server`.
 - `docs/adr/0001-workspace-and-boundaries.md` — Architectural Decision Record detailing crate boundaries, conventions, and fitness functions.
+- `docs/adr/0002-golden-paths-and-pit-of-success.md` — Golden Paths for handlers, errors, pairing, typed IDs, write transactions, and mechanical fitness tests.
+
+## Golden Paths (Mechanically Enforced)
+
+1. **HTTP handlers & errors (`crates/tachyon-server/src/http/api.rs`):** Extract JSON bodies with `ApiJson<T>` or `OptionalApiJson<T>` (never raw `Bytes` + `serde_json::from_slice`). Return `Result<impl IntoResponse, DomainError>` where every HTTP error implements `IntoResponse` via `ApiError` (no `.status_and_payload()` helpers).
+2. **GitHub App pairing (`crates/tachyon-server/src/services/github/broker.rs`):** Pair exclusively through `broker.begin_pairing().await` and `PairingSession::commit_credentials(...)` so locking, AAD-bound encryption, DB upsert, live webhook-secret hot-reload, and cache invalidation are atomic.
+3. **Typed IDs & Parse, Don't Validate (`crates/tachyon-server/src/support/`):** Use `LocalInstallationId` vs. `GitHubInstallationId`, `GitHubAppId`, `GitHubRepoId`, `NonEmptyString`, `HttpUrl`, `RunnerLabels`, `ValidatedRsaPrivateKeyPem`, and `ConfiguredVia` enum instead of raw `i64`/`String` primitives.
+4. **SQLite/Postgres write transactions (`crates/tachyon-server/src/support/db.rs`):** Use `write_transaction`, `write_transaction_with_attempts`, or `lock_repository_row` whenever a transaction reads before writing; never inline no-op `UPDATE`s in feature modules.
+5. **CLI HTTP requests (`crates/tachyon-cli/src/lib.rs`):** Use a configured `reqwest::Client` with an explicit timeout (`reqwest::get` is disallowed by `clippy.toml`). Zero `#[allow(...)]` suppressions in production `src/`.
 
 ## Single Verification Command
 
