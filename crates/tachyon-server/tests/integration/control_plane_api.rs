@@ -4,20 +4,28 @@ use std::time::{Duration, Instant};
 
 use app::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use app::http::middleware::TAILSCALE_USER_LOGIN_HEADER;
+use app::jobs::RunJobWorkflow;
 use app::models::{
-    GithubInstallation, JobEvent, JobEventLevel, JobEventType, Repository, WorkflowJob, WorkflowJobConclusion,
-    WorkflowJobStatus,
+    GithubInstallation, JobEvent, JobEventLevel, JobEventType, Repository, RunnerNode, RunnerNodeStatus, RunnerSlot,
+    RunnerSlotStatus, WorkflowJob, WorkflowJobConclusion, WorkflowJobStatus,
 };
-use app::services::{JobCancellationRegistry, JobEventBroadcaster, JobEventNotification};
+use app::services::cache::{CacheService, JobScope, ReserveOutcome};
+use app::services::{
+    DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification, SlotReleaseNotifier,
+    WorkerPoolConfig, run_embedded_worker_pool,
+};
 use app::support::write_transaction;
+use laravel::db;
 use laravel::model::{create, update};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tachyon_shared::{
-    CancelOutcome, JobCancelResponse, JobConclusion, JobEventKind, JobStatus, PollOutcome, PollResponse, RerunOutcome,
-    RunListResponse, RunLookupResponse, RunRerunResponse, RunStatus,
+    CancelOutcome, HostAdmissionResponse, HostStatusResponse, JobCancelResponse, JobConclusion, JobEventKind,
+    JobStatus, NodeStatus, PollOutcome, PollResponse, RerunOutcome, RunListResponse, RunLookupResponse,
+    RunRerunResponse, RunStatus,
 };
+use tokio_util::task::TaskTracker;
 
 use crate::common::mock_github::{MockGitHub, installation_json, repository_json, spawn_mock_github};
 use crate::common::{TestApp, TestAppOptions, pair_github_app, spawn_app_with, unique_sqlite_url};
@@ -680,4 +688,182 @@ async fn rerun_is_idempotent_for_active_and_green_runs() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     harness.finish().await;
+}
+
+#[tokio::test]
+async fn host_status_reports_utilization_saturation_labels_and_cache_ratio() {
+    let harness = Harness::start("host-status").await;
+    for name in ["a", "b", "c"] {
+        harness.job(JobSpec::new(9301, name)).await;
+    }
+    harness.job(JobSpec::new(9302, "running").running()).await;
+
+    let (node, labels) = harness
+        .server
+        .app
+        .scope(async || {
+            let node = RunnerNode::query()
+                .filter(RunnerNode::is_local.eq(true))
+                .first()
+                .await
+                .unwrap()
+                .expect("bootstrapped local node");
+            let mut slot = RunnerSlot::query()
+                .filter(RunnerSlot::runner_node_id.eq(node.id))
+                .first()
+                .await
+                .unwrap()
+                .expect("slot");
+            update!(slot {
+                status: RunnerSlotStatus::Busy
+            })
+            .await
+            .unwrap();
+            let labels = node.labels_json.0.clone();
+            (node, labels)
+        })
+        .await;
+
+    let cache = (*harness.server.app.resolve::<CacheService>().await).clone();
+    let repository_id = harness.repository.id;
+    harness
+        .server
+        .app
+        .scope(async || {
+            let (entry_id, storage_path) = match cache.reserve_entry(repository_id, "deps-v1", "v1").await.unwrap() {
+                ReserveOutcome::Reserved {
+                    entry_id, storage_path, ..
+                } => (entry_id, storage_path),
+                ReserveOutcome::Conflict => unreachable!("fresh key cannot conflict"),
+            };
+            let blob = cache.storage().resolve_blob_path(&storage_path).unwrap();
+            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+            std::fs::write(&blob, b"cached").unwrap();
+            let mut entry = app::models::CacheEntry::find_or_fail(entry_id).await.unwrap();
+            update!(entry {
+                status: app::models::CacheEntryStatus::Committed,
+                size_bytes: 6_i64,
+            })
+            .await
+            .unwrap();
+
+            let scope = JobScope {
+                job_id: 1,
+                repository_id,
+                scope_ref: "refs/heads/main".to_owned(),
+            };
+            for key in ["deps-v1", "deps-v1", "deps-v1", "missing"] {
+                cache.lookup_entry(&scope, key, &[], "v1").await.unwrap();
+            }
+        })
+        .await;
+
+    let status: HostStatusResponse = harness.get("/api/v1/host/status").await;
+    assert_eq!(status.node.id, node.id);
+    assert_eq!(status.node.status, NodeStatus::Online);
+    assert_eq!(status.node.labels, labels);
+    assert!(status.node.labels.contains(&"self-hosted".to_owned()));
+    assert_eq!(status.utilization.slots_total, u64::try_from(node.max_slots).unwrap());
+    assert_eq!(status.utilization.slots_busy, 1);
+    assert!((status.utilization.slot_percent - 100.0 / status.utilization.slots_total as f64).abs() < 0.01);
+    assert!(status.utilization.memory_total_bytes > 0);
+    assert!((0.0..=100.0).contains(&status.utilization.memory_percent));
+    assert!(status.utilization.disk_total_bytes > 0);
+    assert!((0.0..=100.0).contains(&status.utilization.disk_percent));
+    assert!((0.0..=100.0).contains(&status.utilization.cpu_percent));
+    assert_eq!(status.saturation.queued_jobs, 3);
+    assert_eq!(status.saturation.in_progress_jobs, 1);
+    assert_eq!(status.cache.hits, 3);
+    assert_eq!(status.cache.misses, 1);
+    assert_eq!(status.cache.hit_ratio, Some(0.75));
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn drain_and_resume_are_idempotent_and_resume_wakes_queued_jobs() {
+    let harness = Harness::start_with(
+        "host-drain",
+        TestAppOptions {
+            queue_connection: Some("database".to_owned()),
+            ..TestAppOptions::default()
+        },
+    )
+    .await;
+    let app = harness.server.app.clone();
+    let notifier = (*app.resolve::<SlotReleaseNotifier>().await).clone();
+
+    let drained: HostAdmissionResponse = harness.post("/api/v1/host/drain", None).await;
+    assert_eq!(drained.status, NodeStatus::Draining);
+    assert!(drained.changed);
+    let again: HostAdmissionResponse = harness.post("/api/v1/host/drain", None).await;
+    assert!(!again.changed);
+    let status: HostStatusResponse = harness.get("/api/v1/host/status").await;
+    assert_eq!(status.node.status, NodeStatus::Draining);
+
+    // A job parked in backoff while cordoned, and an idle worker pool that would otherwise sleep a minute.
+    app.scope(async || {
+        use laravel::prelude::*;
+        RunJobWorkflow {
+            workflow_job_id: 424_242,
+        }
+        .dispatch()
+        .delay(1.hours())
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(queued_job_count(&app).await, 1);
+
+    let runtime = (*app.resolve::<DaemonRuntime>().await).clone();
+    let tracker = TaskTracker::new();
+    let mut pool_config = WorkerPoolConfig::from_app(&app).expect("database queue");
+    pool_config.poll_interval = Duration::from_secs(60);
+    let pool = tokio::spawn(run_embedded_worker_pool(
+        app.clone(),
+        runtime.clone(),
+        tracker.clone(),
+        pool_config,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(queued_job_count(&app).await, 1, "delayed job must wait while drained");
+
+    let epoch = notifier.epoch();
+    let resumed: HostAdmissionResponse = harness.post("/api/v1/host/resume", None).await;
+    assert_eq!(resumed.status, NodeStatus::Online);
+    assert!(resumed.changed);
+    assert!(notifier.epoch() > epoch);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while queued_job_count(&app).await > 0 {
+        assert!(Instant::now() < deadline, "resume must wake the parked queue job");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let repeat: HostAdmissionResponse = harness.post("/api/v1/host/resume", None).await;
+    assert!(!repeat.changed);
+    assert_eq!(repeat.status, NodeStatus::Online);
+
+    let node_status = app
+        .scope(async || {
+            RunnerNode::query()
+                .filter(RunnerNode::is_local.eq(true))
+                .first()
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        })
+        .await;
+    assert_eq!(node_status, RunnerNodeStatus::Online);
+
+    runtime.begin_drain();
+    pool.await.unwrap();
+    tracker.close();
+    tracker.wait().await;
+    harness.finish().await;
+}
+
+async fn queued_job_count(app: &laravel::Application) -> u64 {
+    app.scope(async || db::table("jobs").count().await.unwrap()).await
 }

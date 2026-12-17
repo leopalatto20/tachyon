@@ -3,8 +3,8 @@ use serde_json::json;
 use tachyon_shared::HealthResponse;
 
 use crate::http::handlers::{
-    cache, github_manifest, github_setup, github_status, job_cancellations, job_logs, poll, repositories,
-    repository_pauses, repository_resumes, run_lookups, run_reruns, runs,
+    cache, github_manifest, github_setup, github_status, host_drains, host_resumes, host_status, job_cancellations,
+    job_logs, poll, repositories, repository_pauses, repository_resumes, run_lookups, run_reruns, runs,
 };
 
 pub fn routes(route: &mut Router) {
@@ -37,4 +37,8 @@ pub fn routes(route: &mut Router) {
     route.get("/runs", runs::index);
     route.get("/runs/lookup", run_lookups::show);
     route.post("/runs/{id}/rerun", run_reruns::store);
+
+    route.get("/host/status", host_status::show);
+    route.post("/host/drain", host_drains::store);
+    route.post("/host/resume", host_resumes::store);
 }

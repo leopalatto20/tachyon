@@ -2,6 +2,7 @@
 //! idempotent run/job/node commands, and USE-style host telemetry.
 
 pub mod commands;
+pub mod host;
 pub mod poll;
 pub mod runs;
 
