@@ -10,18 +10,20 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use http::{HeaderMap, StatusCode};
 use laravel::Application;
-use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
+use tachyon_shared::ApiErrorCode;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::actions::github_webhooks::ingest_github_webhook;
 use crate::config::surfaces::SurfacesConfig;
+use crate::http::api::ApiError;
 use crate::http::middleware::{
     CacheJobClaims, CacheJobTokenState, CacheJobTokenVerifier, GitHubHmacState, cache_job_token_middleware,
     github_hmac_middleware,
 };
 use crate::services::JobCancellationRegistry;
 use crate::services::github::{GitHubCredentialBroker, LiveWebhookSecret};
+use crate::support::trim_non_empty;
 
 /// GitHub event-type header naming the webhook delivery's payload schema.
 pub const GITHUB_EVENT_HEADER: &str = "x-github-event";
@@ -84,21 +86,8 @@ impl BoundListeners {
 #[must_use]
 pub fn cache_job_token_verifier(app: &Application) -> CacheJobTokenVerifier {
     let surfaces = app.config().section::<SurfacesConfig>();
-    let explicit = surfaces
-        .cache_token_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-
-    let material = explicit
-        .or_else(|| {
-            app.config()
-                .app
-                .key
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
+    let material = trim_non_empty(surfaces.cache_token_secret.as_deref())
+        .or_else(|| trim_non_empty(app.config().app.key.as_deref()))
         .map(str::as_bytes);
 
     CacheJobTokenVerifier::from_secret_material(material)
@@ -193,7 +182,7 @@ pub async fn bind_loopback_listener(host: &str, port: u16) -> io::Result<TcpList
 /// Bind the Container Ingress listener, preferring an explicit bind IP if given, otherwise trying
 /// the Docker bridge IP (`172.17.0.1`) and falling back to loopback (`127.0.0.1`) when unavailable.
 pub async fn bind_container_listener(explicit_bind: Option<&str>, port: u16) -> io::Result<TcpListener> {
-    if let Some(raw_bind) = explicit_bind.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(raw_bind) = trim_non_empty(explicit_bind) {
         let ip: IpAddr = raw_bind.parse().map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -325,8 +314,7 @@ async fn github_webhook_handler(State(state): State<WebhookState>, headers: Head
         }
         Err(error) => {
             tracing::warn!(delivery, event = ?event, error = %error, "failed to process GitHub webhook");
-            let (status, payload) = error.status_and_payload();
-            (status, Json(payload)).into_response()
+            error.into_response()
         }
     }
 }
@@ -343,8 +331,5 @@ async fn cache_health_handler(Extension(claims): Extension<CacheJobClaims>) -> i
 }
 
 async fn surface_not_found() -> impl IntoResponse {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ApiErrorResponse::new(ApiErrorCode::NotFound, "route not found")),
-    )
+    ApiError::new(StatusCode::NOT_FOUND, ApiErrorCode::NotFound, "route not found")
 }
