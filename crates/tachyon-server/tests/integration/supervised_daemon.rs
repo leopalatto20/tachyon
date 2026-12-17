@@ -365,7 +365,9 @@ impl DaemonHarness {
             .send()
             .await
             .expect("pair request");
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "github setup failed: {body}");
 
         Self {
             app: application,
