@@ -22,7 +22,7 @@ use crate::models::{
     WorkflowJobConclusion, WorkflowJobStatus,
 };
 use crate::services::github::GitHubCredentialBroker;
-use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification};
+use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification, LogService};
 use crate::support::{GitHubInstallationId, trim_non_empty, write_transaction_with_attempts};
 pub use crate::support::{canonical_label, labels_satisfied};
 
@@ -89,13 +89,14 @@ pub async fn ingest_github_webhook(
     cancellations: &JobCancellationRegistry,
     runtime: &DaemonRuntime,
     events: &JobEventBroadcaster,
+    logs: &LogService,
 ) -> Result<WebhookAck, WebhookError> {
     let event = trim_non_empty(event).ok_or(WebhookError::MissingEvent)?;
 
     match event {
         "workflow_job" => {
             let payload: WorkflowJobEvent = parse_payload(event, body)?;
-            ingest_workflow_job(payload, cancellations, runtime, events).await
+            ingest_workflow_job(payload, cancellations, runtime, events, logs).await
         }
         "installation" => {
             let payload: InstallationEvent = parse_payload(event, body)?;
@@ -220,6 +221,7 @@ enum Projection {
     Projected {
         workflow_job_id: i64,
         cancelled: bool,
+        terminal_status: Option<(&'static str, Option<&'static str>)>,
         events: Vec<JobEventNotification>,
     },
 }
@@ -229,6 +231,7 @@ async fn ingest_workflow_job(
     cancellations: &JobCancellationRegistry,
     runtime: &DaemonRuntime,
     events: &JobEventBroadcaster,
+    logs: &LogService,
 ) -> Result<WebhookAck, WebhookError> {
     const EVENT: &str = "workflow_job";
     let action = payload.action.as_str();
@@ -269,9 +272,13 @@ async fn ingest_workflow_job(
         Projection::Projected {
             workflow_job_id,
             cancelled,
+            terminal_status,
             events: committed_events,
         } => {
             events.publish_all(committed_events);
+            if let Some((status, conclusion)) = terminal_status {
+                logs.complete_job(workflow_job_id, status, conclusion);
+            }
             if cancelled && cancellations.cancel(workflow_job_id) {
                 tracing::info!(workflow_job_id, "signalled cooperative cancellation for workflow job");
             }
@@ -399,7 +406,7 @@ async fn project_workflow_job(
         }
         for step in &job.steps {
             for event in NewEvent::for_step(step) {
-                if let Some(committed) = record_event(&workflow_job, event).await? {
+                if let Some(committed) = record_dedup_job_event(workflow_job.id, event).await? {
                     committed_events.push(committed);
                 }
             }
@@ -412,10 +419,20 @@ async fn project_workflow_job(
         committed_events.push(event);
     }
 
+    let terminal_status = workflow_job.status.is_terminal().then(|| {
+        let status = match workflow_job.status {
+            WorkflowJobStatus::Cancelled => "cancelled",
+            WorkflowJobStatus::Failed => "failed",
+            _ => "completed",
+        };
+        (status, workflow_job.conclusion.map(conclusion_label))
+    });
+
     Ok(Projection::Projected {
         workflow_job_id: workflow_job.id,
         cancelled: observation.status == WorkflowJobStatus::Cancelled
             && workflow_job.status == WorkflowJobStatus::Cancelled,
+        terminal_status,
         events: committed_events,
     })
 }
@@ -567,47 +584,37 @@ impl NewEvent {
         }
     }
 
-    fn for_step(step: &StepPayload) -> Vec<Self> {
+    fn for_step(step: &StepPayload) -> Vec<PendingJobEvent> {
         let mut events = Vec::new();
-        let details = json!({
-            "number": step.number,
-            "name": step.name,
-            "status": step.status,
-            "conclusion": step.conclusion,
-        });
-
         let started_at = step.started_at.as_deref().and_then(parse_github_timestamp);
         let completed_at = step.completed_at.as_deref().and_then(parse_github_timestamp);
         let is_completed = step.status == "completed";
 
         if let Some(started_at) = started_at.filter(|_| step.status == "in_progress" || is_completed) {
-            events.push(Self {
-                event_type: JobEventType::StepStarted,
-                level: JobEventLevel::Info,
-                message: format!("Step {} `{}` started", step.number, step.name),
-                payload: details.clone(),
-                occurred_at: started_at,
-                dedup_key: format!("step:{}:started", step.number),
-            });
+            events.push(PendingJobEvent::step_started(step.number, &step.name, started_at));
         }
 
         if is_completed {
             let conclusion = step.conclusion.as_deref().unwrap_or("unknown");
-            let level = match conclusion {
-                "failure" | "timed_out" => JobEventLevel::Error,
-                "cancelled" => JobEventLevel::Warn,
-                _ => JobEventLevel::Info,
-            };
-            events.push(Self {
-                event_type: JobEventType::StepCompleted,
-                level,
-                message: format!("Step {} `{}` completed ({conclusion})", step.number, step.name),
-                payload: details,
-                occurred_at: completed_at
-                    .or(started_at)
-                    .unwrap_or_else(|| laravel::now().timestamp()),
-                dedup_key: format!("step:{}:completed", step.number),
-            });
+            let occurred_at = completed_at
+                .or(started_at)
+                .unwrap_or_else(|| laravel::now().timestamp());
+            if matches!(conclusion, "failure" | "timed_out") {
+                events.push(PendingJobEvent::step_failed(
+                    step.number,
+                    &step.name,
+                    conclusion,
+                    Vec::new(),
+                    occurred_at,
+                ));
+            } else {
+                events.push(PendingJobEvent::step_completed(
+                    step.number,
+                    &step.name,
+                    conclusion,
+                    occurred_at,
+                ));
+            }
         }
 
         events

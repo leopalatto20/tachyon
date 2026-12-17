@@ -25,7 +25,7 @@ use crate::http::middleware::{
 use crate::services::cache::{CacheService, build_blob_capability_router};
 use crate::services::github::{GitHubCredentialBroker, LiveWebhookSecret};
 use crate::services::proxy::{ContainerProxyState, ProxyCaService, ProxyHookChain, serve_container_surface};
-use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster};
+use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, LogService};
 use crate::support::trim_non_empty;
 
 /// GitHub event-type header naming the webhook delivery's payload schema.
@@ -117,12 +117,16 @@ pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
     let live_secret = app.resolve::<LiveWebhookSecret>().await;
     hmac_state = hmac_state.with_live_secret((*live_secret).clone());
 
+    let logs = (*app.resolve::<LogService>().await).clone();
+    logs.attach_app(app.clone());
+
     let webhook_state = WebhookState {
         app: app.clone(),
         broker: (*app.resolve::<GitHubCredentialBroker>().await).clone(),
         cancellations: (*app.resolve::<JobCancellationRegistry>().await).clone(),
         runtime: (*app.resolve::<DaemonRuntime>().await).clone(),
         events: (*app.resolve::<JobEventBroadcaster>().await).clone(),
+        logs,
     };
     let webhook = build_webhook_router(webhook_state, hmac_state, surfaces.webhook_max_body_bytes);
     let verifier = cache_job_token_verifier(app);
@@ -151,6 +155,7 @@ pub struct WebhookState {
     pub cancellations: JobCancellationRegistry,
     pub runtime: DaemonRuntime,
     pub events: JobEventBroadcaster,
+    pub logs: LogService,
 }
 
 /// Build the isolated Webhook Ingress router (`POST /webhooks/github` only; all other methods/paths return `404`).
@@ -356,6 +361,7 @@ async fn github_webhook_handler(State(state): State<WebhookState>, headers: Head
                 &state.cancellations,
                 &state.runtime,
                 &state.events,
+                &state.logs,
             )
             .await
         })

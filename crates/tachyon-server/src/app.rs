@@ -7,14 +7,14 @@ use laravel::{Application, inertia, model};
 use crate::actions;
 use crate::config::github::GitHubConfig;
 use crate::config::proxy::ProxyConfig;
-use crate::console::{CachePrune, Serve};
+use crate::console::{CachePrune, LogsPrune, Serve};
 use crate::http::middleware::{HandleInertiaRequests, tailscale_auth};
 use crate::models::User;
 use crate::routes;
 use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
 use crate::services::{
     BootFencer, CacheProxyHook, CacheService, DaemonRuntime, JobCancellationRegistry, JobContainerDriver,
-    JobEventBroadcaster, ProxyCaService, ProxyHookChain, SlotReleaseNotifier,
+    JobEventBroadcaster, LogService, ProxyCaService, ProxyHookChain, SlotReleaseNotifier,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -42,8 +42,24 @@ pub fn configure() -> ApplicationBuilder {
                 Ok(CacheService::from_config(app.config(), runtime))
             });
             app.singleton(async |app| {
+                let runtime = (*app.resolve::<DaemonRuntime>().await?).clone();
+                Ok(LogService::from_config(app.config(), runtime))
+            });
+            app.singleton(async |app| {
+                Ok(crate::jobs::WorkflowContext {
+                    cancellations: (*app.resolve::<JobCancellationRegistry>().await?).clone(),
+                    fencer: (*app.resolve::<BootFencer>().await?).clone(),
+                    runtime: (*app.resolve::<DaemonRuntime>().await?).clone(),
+                    drivers: (*app.resolve::<JobContainerDriver>().await?).clone(),
+                    logs: (*app.resolve::<LogService>().await?).clone(),
+                })
+            });
+            app.singleton(async |app| {
                 let cache = (*app.resolve::<CacheService>().await?).clone();
-                Ok(ProxyHookChain::new().with_hook(Arc::new(CacheProxyHook::new(cache))))
+                let logs = (*app.resolve::<LogService>().await?).clone();
+                Ok(ProxyHookChain::new()
+                    .with_hook(Arc::new(CacheProxyHook::new(cache)))
+                    .with_hook(Arc::new(logs.proxy_hook())))
             });
             app.singleton(async |app| {
                 let github_config = app.config().section::<GitHubConfig>();
@@ -67,6 +83,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_commands(|commands, _| {
             commands.add::<Serve>();
             commands.add::<CachePrune>();
+            commands.add::<LogsPrune>();
         })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();

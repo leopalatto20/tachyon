@@ -315,19 +315,23 @@ async fn process_reserved_job(app: Application, config: WorkerPoolConfig, reserv
     let fencer = (*app.resolve::<BootFencer>().await).clone();
     let runtime = (*app.resolve::<DaemonRuntime>().await).clone();
     let drivers = (*app.resolve::<JobContainerDriver>().await).clone();
+    let logs = (*app.resolve::<crate::services::LogService>().await).clone();
 
     let run_result = app
         .scope(async || {
             tokio::time::timeout(
                 EMBEDDED_JOB_TIMEOUT,
-                RunJobWorkflow::execute(
+                RunJobWorkflow::execute_with_services(
                     data.workflow_job_id,
                     reserved.attempts,
-                    &broker,
-                    &cancellations,
-                    &fencer,
-                    &runtime,
-                    &drivers,
+                    crate::jobs::WorkflowServices {
+                        broker: &broker,
+                        cancellations: &cancellations,
+                        fencer: &fencer,
+                        runtime: &runtime,
+                        drivers: &drivers,
+                        logs: Some(&logs),
+                    },
                 ),
             )
             .await
