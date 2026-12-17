@@ -457,6 +457,7 @@ fn github_status_and_login_manifest_and_manual() {
     let manifest_resp = GithubManifestStartResponse {
         state: "csrf-state-123".to_owned(),
         action_url: "https://github.com/settings/apps/new?state=csrf-state-123".to_owned(),
+        launch_url: Some("https://tachyon.ts.net/api/v1/github/manifest/csrf-state-123/form".to_owned()),
         webhook_url: "https://tachyon.ts.net/webhooks/github".to_owned(),
         redirect_url: "https://tachyon.ts.net/api/v1/github/manifest/callback".to_owned(),
         manifest: GithubAppManifest {
@@ -542,6 +543,107 @@ fn github_status_and_login_manifest_and_manual() {
     assert_eq!(reqs[0].target, "/api/v1/github/status");
     assert_eq!(reqs[1].target, "/api/v1/github/manifest");
     assert_eq!(reqs[2].target, "/api/v1/github/setup");
+}
+
+#[test]
+fn github_login_manifest_polls_until_paired_and_handles_headless_ssh_and_timeout() {
+    let unconfigured = GithubAppStatusResponse::unconfigured(0);
+    let configured = GithubAppStatusResponse {
+        configured: true,
+        app_id: Some(12345),
+        slug: Some("tachyon-ci".to_owned()),
+        name: Some("Tachyon CI".to_owned()),
+        html_url: Some("https://github.com/apps/tachyon-ci".to_owned()),
+        webhook_url: Some("https://tachyon.ts.net/webhooks/github".to_owned()),
+        configured_via: Some(GithubAppConfiguredVia::Manifest),
+        has_private_key: true,
+        has_webhook_secret: true,
+        installation_count: 0,
+        updated_at: Some("2026-12-17T08:05:00Z".to_owned()),
+    };
+    let manifest_loopback = GithubManifestStartResponse {
+        state: "csrf-state-loopback".to_owned(),
+        action_url: "https://github.com/settings/apps/new?state=csrf-state-loopback".to_owned(),
+        launch_url: Some("http://127.0.0.1:8000/api/v1/github/manifest/csrf-state-loopback/form".to_owned()),
+        webhook_url: "https://tachyon.ts.net/webhooks/github".to_owned(),
+        redirect_url: "http://127.0.0.1:8000/api/v1/github/manifest/callback".to_owned(),
+        manifest: GithubAppManifest {
+            name: "Tachyon CI".to_owned(),
+            url: "http://127.0.0.1:8000".to_owned(),
+            hook_attributes: GithubManifestHookAttributes {
+                url: "https://tachyon.ts.net/webhooks/github".to_owned(),
+                active: true,
+            },
+            redirect_url: "http://127.0.0.1:8000/api/v1/github/manifest/callback".to_owned(),
+            public: false,
+            default_permissions: BTreeMap::from([("actions".to_owned(), "write".to_owned())]),
+            default_events: vec!["workflow_job".to_owned()],
+        },
+        expires_at: "2026-12-17T08:15:00Z".to_owned(),
+    };
+
+    // 1. Poll mode: baseline status -> manifest start -> poll returns configured -> prints Install App URL
+    let (base_url, handle) = spawn_scripted_server(vec![
+        ScriptedResponse::json("200 OK", &unconfigured),
+        ScriptedResponse::json("200 OK", &manifest_loopback),
+        ScriptedResponse::json("200 OK", &configured),
+    ]);
+    let out = tachyon_bin()
+        .env("NO_COLOR", "1")
+        .env("SSH_CONNECTION", "10.0.0.2 54321 10.0.0.1 22")
+        .args(["--host", &base_url, "github", "login", "--no-open", "--wait", "5"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(out).expect("utf8 stdout");
+    assert!(stdout.contains("Launch URL:    http://127.0.0.1:8000/api/v1/github/manifest/csrf-state-loopback/form"));
+    assert!(stdout.contains("ssh -L 8000:127.0.0.1:8000"));
+    assert!(stdout.contains("GitHub App: configured"));
+    assert!(stdout.contains("Install App:     https://github.com/apps/tachyon-ci/installations/new"));
+    let reqs = handle.join().expect("server");
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].target, "/api/v1/github/status");
+    assert_eq!(reqs[1].target, "/api/v1/github/manifest");
+    assert_eq!(reqs[2].target, "/api/v1/github/status");
+
+    // 2. --no-wait exits immediately without polling
+    let (base_url, handle) = spawn_scripted_server(vec![ScriptedResponse::json("200 OK", &manifest_loopback)]);
+    let out = tachyon_bin()
+        .env("NO_COLOR", "1")
+        .args(["--host", &base_url, "github", "login", "--no-open", "--no-wait"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(out).expect("utf8 stdout");
+    assert!(stdout.contains("Launch URL:"));
+    assert!(stdout.contains("--callback-code"));
+    let reqs = handle.join().expect("server");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].target, "/api/v1/github/manifest");
+
+    // 3. Timeout exits with code 3 (EXIT_POLL_TIMEOUT)
+    let (base_url, handle) = spawn_scripted_server(vec![
+        ScriptedResponse::json("200 OK", &unconfigured),
+        ScriptedResponse::json("200 OK", &manifest_loopback),
+        ScriptedResponse::json("200 OK", &unconfigured),
+        ScriptedResponse::json("200 OK", &unconfigured),
+        ScriptedResponse::json("200 OK", &unconfigured),
+    ]);
+    let out = tachyon_bin()
+        .env("NO_COLOR", "1")
+        .args(["--host", &base_url, "github", "login", "--no-open", "--wait", "1"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(out).expect("utf8 stdout");
+    assert!(stdout.contains("Timed out waiting for GitHub App pairing"));
+    drop(handle);
 }
 
 #[test]

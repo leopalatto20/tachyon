@@ -123,6 +123,13 @@ pub async fn import_manual_credentials(
     github_app_status().await
 }
 
+/// Persisted GitHub App Manifest payload ready to be rendered into a browser POST form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingManifestForm {
+    pub action_url: String,
+    pub manifest_json: String,
+}
+
 /// Start a GitHub App Manifest dynamic client registration flow with server-side CSRF `state`
 /// binding and auto-populated Tailscale Funnel webhook URL.
 pub async fn start_manifest_flow(
@@ -150,14 +157,6 @@ pub async fn start_manifest_flow(
     let expires_at = Timestamp::from_second(now_secs + ttl_secs)
         .map_err(|err| PairingError::Internal(format!("failed to compute manifest expiry: {err}")))?;
 
-    create!(GithubManifestState {
-        state_hash,
-        webhook_url: webhook_url.as_str().to_owned(),
-        expires_at,
-    })
-    .await
-    .map_err(|err| PairingError::Internal(err.to_string()))?;
-
     let mut default_permissions = BTreeMap::new();
     default_permissions.insert("actions".to_owned(), "write".to_owned());
     default_permissions.insert("administration".to_owned(), "write".to_owned());
@@ -168,7 +167,7 @@ pub async fn start_manifest_flow(
     let webhook_url_str = webhook_url.into_string();
     let manifest = GithubAppManifest {
         name: app_name,
-        url: control_plane_origin,
+        url: control_plane_origin.clone(),
         hook_attributes: GithubManifestHookAttributes {
             url: webhook_url_str.clone(),
             active: true,
@@ -193,13 +192,62 @@ pub async fn start_manifest_flow(
         None => format!("{web_base}/settings/apps/new?state={state}"),
     };
 
+    let manifest_json = serde_json::to_string(&manifest)
+        .map_err(|err| PairingError::Internal(format!("failed to serialize GitHub App manifest: {err}")))?;
+
+    create!(GithubManifestState {
+        state_hash,
+        webhook_url: webhook_url_str.clone(),
+        action_url: Some(action_url.clone()),
+        manifest_json: Some(manifest_json),
+        expires_at,
+    })
+    .await
+    .map_err(|err| PairingError::Internal(err.to_string()))?;
+
+    let launch_url = format!("{control_plane_origin}/api/v1/github/manifest/{state}/form");
+
     Ok(GithubManifestStartResponse {
         state,
         action_url,
+        launch_url: Some(launch_url),
         webhook_url: webhook_url_str,
         redirect_url,
         manifest,
         expires_at: expires_at.to_string(),
+    })
+}
+
+/// Load a pending, unconsumed, non-expired manifest form payload by its raw CSRF `state` token.
+pub async fn load_pending_manifest_form(state: &str) -> Result<PendingManifestForm, PairingError> {
+    let Some(state) = NonEmptyString::parse(state) else {
+        return Err(PairingError::InvalidState);
+    };
+
+    let state_hash = sha256_hex(state.as_str());
+    let manifest_state = GithubManifestState::query()
+        .filter(GithubManifestState::state_hash.eq(&state_hash))
+        .first()
+        .await
+        .map_err(|err| PairingError::Internal(err.to_string()))?
+        .ok_or(PairingError::InvalidState)?;
+
+    if manifest_state.consumed_at.is_some() {
+        return Err(PairingError::StateAlreadyConsumed);
+    }
+
+    let now = laravel::now().timestamp();
+    if manifest_state.expires_at <= now {
+        return Err(PairingError::ExpiredState);
+    }
+
+    let (Some(action_url), Some(manifest_json)) = (manifest_state.action_url, manifest_state.manifest_json) else {
+        return Err(PairingError::InvalidState);
+    };
+
+    Ok(PendingManifestForm {
+        action_url,
+        manifest_json,
     })
 }
 

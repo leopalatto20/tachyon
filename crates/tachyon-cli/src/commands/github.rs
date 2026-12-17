@@ -1,16 +1,23 @@
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use tachyon_shared::{
     GithubAppConfiguredVia, GithubAppSetupRequest, GithubAppStatusResponse, GithubManifestCallbackRequest,
     GithubManifestStartRequest, GithubManifestStartResponse,
 };
+use url::Url;
 
 use crate::client::TachyonClient;
-use crate::error::CliError;
+use crate::config::CliEnv;
+use crate::error::{CliError, EXIT_POLL_TIMEOUT, EXIT_SUCCESS};
 use crate::output::{OutputStyle, Tone, write_json};
+
+const DEFAULT_LOGIN_WAIT_SECONDS: u64 = 300;
+const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Subcommand)]
 pub enum GithubCommand {
@@ -41,6 +48,18 @@ pub struct GithubLoginArgs {
     /// Optional redirect URL override for Manifest registration.
     #[arg(long)]
     pub redirect_url: Option<String>,
+
+    /// Do not automatically open the Manifest launch URL in a browser.
+    #[arg(long)]
+    pub no_open: bool,
+
+    /// Print the Manifest launch URL and exit immediately instead of waiting for pairing to complete.
+    #[arg(long)]
+    pub no_wait: bool,
+
+    /// Maximum seconds to wait for GitHub App Manifest pairing to complete (`0` disables waiting).
+    #[arg(long, default_value_t = DEFAULT_LOGIN_WAIT_SECONDS)]
+    pub wait: u64,
 
     /// Complete a pending Manifest flow by submitting the callback `code` (requires `--callback-state`).
     #[arg(long)]
@@ -79,27 +98,57 @@ pub struct GithubLoginArgs {
     pub html_url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusBaseline {
+    configured: bool,
+    app_id: Option<i64>,
+    updated_at: Option<String>,
+}
+
+impl StatusBaseline {
+    fn from_status(status: &GithubAppStatusResponse) -> Self {
+        Self {
+            configured: status.configured,
+            app_id: status.app_id,
+            updated_at: status.updated_at.clone(),
+        }
+    }
+
+    fn is_newly_paired(&self, current: &GithubAppStatusResponse) -> bool {
+        if !current.configured {
+            return false;
+        }
+        if !self.configured {
+            return true;
+        }
+        current.app_id != self.app_id || current.updated_at != self.updated_at
+    }
+}
+
 pub async fn run(
     cmd: GithubCommand,
     client: &TachyonClient,
+    env: &CliEnv,
     style: OutputStyle,
     out: &mut impl Write,
-) -> Result<(), CliError> {
+) -> Result<u8, CliError> {
     match cmd {
         GithubCommand::Status => {
             let status: GithubAppStatusResponse = client.get_json("/api/v1/github/status", &[]).await?;
-            render_status(&status, style, out)
+            render_status(&status, style, out)?;
+            Ok(EXIT_SUCCESS)
         }
-        GithubCommand::Login(args) => run_login(*args, client, style, out).await,
+        GithubCommand::Login(args) => run_login(*args, client, env, style, out).await,
     }
 }
 
 async fn run_login(
     args: GithubLoginArgs,
     client: &TachyonClient,
+    env: &CliEnv,
     style: OutputStyle,
     out: &mut impl Write,
-) -> Result<(), CliError> {
+) -> Result<u8, CliError> {
     if args.callback_code.is_some() || args.callback_state.is_some() {
         let code = args
             .callback_code
@@ -116,7 +165,9 @@ async fn run_login(
                 &GithubManifestCallbackRequest { code, state },
             )
             .await?;
-        return render_status(&status, style, out);
+        render_status(&status, style, out)?;
+        render_install_hint(&status, style, out)?;
+        return Ok(EXIT_SUCCESS);
     }
 
     if args.manual {
@@ -161,8 +212,18 @@ async fn run_login(
         };
 
         let status: GithubAppStatusResponse = client.post_json("/api/v1/github/setup", &request).await?;
-        return render_status(&status, style, out);
+        render_status(&status, style, out)?;
+        render_install_hint(&status, style, out)?;
+        return Ok(EXIT_SUCCESS);
     }
+
+    let should_wait = !style.json && !args.no_wait && args.wait > 0;
+    let baseline = if should_wait {
+        let status: GithubAppStatusResponse = client.get_json("/api/v1/github/status", &[]).await?;
+        Some(StatusBaseline::from_status(&status))
+    } else {
+        None
+    };
 
     let request = GithubManifestStartRequest {
         app_name: args.app_name,
@@ -172,7 +233,77 @@ async fn run_login(
     };
 
     let manifest: GithubManifestStartResponse = client.post_json("/api/v1/github/manifest", &request).await?;
-    render_manifest_start(&manifest, style, out)
+    if style.json {
+        write_json(out, &manifest)?;
+        return Ok(EXIT_SUCCESS);
+    }
+
+    render_manifest_start(&manifest, style, out)?;
+
+    if let Some(launch_url) = manifest.launch_url.as_deref() {
+        if env.is_ssh_session() && is_loopback_url(launch_url) {
+            writeln!(
+                out,
+                "  Note:          SSH session with a loopback Control Plane URL detected. Forward port 8000 (`ssh -L 8000:127.0.0.1:8000 <server>`) or connect via Tailscale Serve, then open the Launch URL in your browser (or use `tachyon github login --manual`)."
+            )?;
+        } else if env.is_headless() {
+            writeln!(
+                out,
+                "  Note:          Headless session detected; open the Launch URL above in your browser to continue."
+            )?;
+        } else if !args.no_open {
+            match open_in_browser(launch_url) {
+                Ok(()) => writeln!(out, "  Browser:       opened Launch URL")?,
+                Err(_) => writeln!(
+                    out,
+                    "  Note:          Could not open browser automatically; open the Launch URL above manually."
+                )?,
+            }
+        }
+    }
+
+    if !should_wait {
+        writeln!(
+            out,
+            "  Next Step:     open the Launch URL above (or run `tachyon github login --callback-code <CODE> --callback-state {}`)",
+            manifest.state
+        )?;
+        return Ok(EXIT_SUCCESS);
+    }
+
+    writeln!(
+        out,
+        "Waiting up to {}s for GitHub App pairing to complete (Ctrl-C to cancel)...",
+        args.wait
+    )?;
+    out.flush()?;
+
+    let Some(baseline) = baseline else {
+        return Ok(EXIT_SUCCESS);
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(args.wait);
+    loop {
+        if Instant::now() >= deadline {
+            writeln!(
+                out,
+                "Timed out waiting for GitHub App pairing. Finish in your browser or run `tachyon github login --callback-code <CODE> --callback-state {}`.",
+                manifest.state
+            )?;
+            return Ok(EXIT_POLL_TIMEOUT);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(LOGIN_POLL_INTERVAL.min(remaining)).await;
+
+        let status: GithubAppStatusResponse = client.get_json("/api/v1/github/status", &[]).await?;
+        if baseline.is_newly_paired(&status) {
+            writeln!(out)?;
+            render_status(&status, style, out)?;
+            render_install_hint(&status, style, out)?;
+            return Ok(EXIT_SUCCESS);
+        }
+    }
 }
 
 fn render_status(status: &GithubAppStatusResponse, style: OutputStyle, out: &mut impl Write) -> Result<(), CliError> {
@@ -226,25 +357,74 @@ fn render_status(status: &GithubAppStatusResponse, style: OutputStyle, out: &mut
     Ok(())
 }
 
+fn render_install_hint(
+    status: &GithubAppStatusResponse,
+    style: OutputStyle,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    if style.json || !status.configured {
+        return Ok(());
+    }
+    if let Some(html_url) = status.html_url.as_deref() {
+        let install_url = format!("{}/installations/new", html_url.trim_end_matches('/'));
+        writeln!(out, "  Install App:     {install_url}")?;
+    }
+    writeln!(
+        out,
+        "  Next Step:       install the GitHub App on your repositories, then run `tachyon repo list --available`"
+    )?;
+    Ok(())
+}
+
 fn render_manifest_start(
     manifest: &GithubManifestStartResponse,
     style: OutputStyle,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    if style.json {
-        return write_json(out, manifest);
-    }
-
     writeln!(out, "{}", style.bold("GitHub App Manifest registration started"))?;
+    if let Some(launch_url) = &manifest.launch_url {
+        writeln!(out, "  Launch URL:    {launch_url}")?;
+    }
     writeln!(out, "  Action URL:    {}", manifest.action_url)?;
     writeln!(out, "  Webhook URL:   {}", manifest.webhook_url)?;
     writeln!(out, "  Redirect URL:  {}", manifest.redirect_url)?;
     writeln!(out, "  State:         {}", manifest.state)?;
     writeln!(out, "  Expires At:    {}", manifest.expires_at)?;
-    writeln!(
-        out,
-        "  Next Step:     submit the manifest to GitHub or run `tachyon github login --callback-code <CODE> --callback-state {}`",
-        manifest.state
-    )?;
     Ok(())
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("open");
+        c.arg(url);
+        c
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
 }

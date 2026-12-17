@@ -74,6 +74,10 @@ pub struct CliEnv {
     pub xdg_config_home: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub no_color: Option<String>,
+    pub ssh_connection: Option<String>,
+    pub ssh_tty: Option<String>,
+    pub display: Option<String>,
+    pub wayland_display: Option<String>,
 }
 
 impl CliEnv {
@@ -86,6 +90,10 @@ impl CliEnv {
                 .map(PathBuf::from),
             home: std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from),
             no_color: std::env::var("NO_COLOR").ok(),
+            ssh_connection: std::env::var("SSH_CONNECTION").ok(),
+            ssh_tty: std::env::var("SSH_TTY").ok(),
+            display: std::env::var("DISPLAY").ok(),
+            wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
         }
     }
 
@@ -105,6 +113,28 @@ impl CliEnv {
     #[must_use]
     pub fn no_color_enabled(&self) -> bool {
         self.no_color.as_deref().is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether the CLI appears to be running inside an SSH session.
+    #[must_use]
+    pub fn is_ssh_session(&self) -> bool {
+        self.ssh_connection.as_deref().is_some_and(|v| !v.trim().is_empty())
+            || self.ssh_tty.as_deref().is_some_and(|v| !v.trim().is_empty())
+    }
+
+    /// Whether launching a local desktop browser is unlikely to succeed (SSH or headless Linux).
+    #[must_use]
+    pub fn is_headless(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let has_display = self.display.as_deref().is_some_and(|v| !v.trim().is_empty());
+            let has_wayland = self.wayland_display.as_deref().is_some_and(|v| !v.trim().is_empty());
+            self.is_ssh_session() || (!has_display && !has_wayland)
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            self.is_ssh_session()
+        }
     }
 }
 
@@ -329,8 +359,7 @@ mod tests {
         let env_with_both = CliEnv {
             tachyon_host: Some("https://env.ts.net".to_owned()),
             xdg_config_home: Some(dir.clone()),
-            home: None,
-            no_color: None,
+            ..CliEnv::default()
         };
 
         assert_eq!(
@@ -346,10 +375,8 @@ mod tests {
         );
 
         let env_file_only = CliEnv {
-            tachyon_host: None,
             xdg_config_home: Some(dir.clone()),
-            home: None,
-            no_color: None,
+            ..CliEnv::default()
         };
         assert_eq!(
             resolve_host(None, &env_file_only).unwrap().unwrap().as_str(),
@@ -364,10 +391,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tachyon-cli-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let env = CliEnv {
-            tachyon_host: None,
             xdg_config_home: Some(dir),
-            home: None,
-            no_color: None,
+            ..CliEnv::default()
         };
         assert_eq!(resolve_host(None, &env).unwrap(), None);
     }
