@@ -17,6 +17,7 @@ use app::services::docker::{
 };
 use app::support::{NonEmptyString, RunnerSlotId, WorkflowJobId};
 use bollard::models::{ContainerCreateBody, HostConfig};
+use bollard::query_parameters::InspectImageOptions;
 use laravel::model::update;
 use laravel::testing::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,6 +44,20 @@ async fn connect_docker_or_skip() -> Option<BollardContainerDriver> {
             panic!("Docker daemon unreachable: {err}");
         }
         eprintln!("Skipping Docker integration test (daemon unreachable: {err})");
+        return None;
+    }
+
+    if let Err(err) = driver
+        .client()
+        .inspect_image(TEST_IMAGE, None::<InspectImageOptions>)
+        .await
+    {
+        if std::env::var("TACHYON_REQUIRE_DOCKER_TESTS").is_ok() {
+            panic!("Test runner image `{TEST_IMAGE}` unavailable: {err}");
+        }
+        eprintln!(
+            "Skipping Docker integration test (image `{TEST_IMAGE}` unavailable; build with ./scripts/build-runner-image.sh: {err})"
+        );
         return None;
     }
 
