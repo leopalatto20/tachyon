@@ -29,6 +29,6 @@ Preconditions:
 
 ## Gotchas
 
-- Running `tachyon-server` from the repo root without an explicit `DATABASE_URL` fails because the default relative URL `sqlite://storage/app/tachyon.sqlite` expects `crates/tachyon-server` as the working directory.
+- `tachyon-server` reads `.env` and resolves relative `DATABASE_URL` paths (such as `sqlite://storage/app/tachyon.sqlite`) against the current working directory. While missing parent directories for writable `mode=rwc` SQLite files are now created automatically on boot, local development should still run from `crates/tachyon-server` (or pass explicit env vars) so `crates/tachyon-server/.env` is loaded.
 - `bootstrap_local_node_if_ready()` intentionally skips bootstrapping if `runner_nodes` or `runner_slots` tables do not exist yet (for example, during `tachyon-server migrate` itself). Bootstrapping runs when `tachyon-server serve` boots after migrations succeed.
 - Re-running `tachyon-server serve` with fewer `TACHYON_LOCAL_SLOTS` removes excess `idle` slots while preserving any `busy` slots.

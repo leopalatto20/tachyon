@@ -120,19 +120,23 @@ This builds `tachyon-runner:local` and runs [`docker/verify.sh`](docker/verify.s
 
 ### 2. Configure the Server
 
-Copy the example environment file and generate an application key:
+Enter `crates/tachyon-server` (Tachyon loads `.env` and default relative `storage/` paths from the current working directory), copy the example environment file, and generate an application key:
 
 ```bash
-cp crates/tachyon-server/.env.example crates/tachyon-server/.env
+cd crates/tachyon-server
+cp .env.example .env
+cargo run -p tachyon-server -- key:generate
 ```
 
-Edit `crates/tachyon-server/.env` and set at minimum:
+Edit `crates/tachyon-server/.env` and verify at minimum:
 
-- `APP_KEY` — 32-byte encryption key (used for encrypting GitHub App credentials and signing job tokens)
+- `APP_KEY` — populated by `key:generate` above (32-byte key used for encrypting GitHub App credentials and signing job tokens)
 - For local development without Tailscale Serve, set `TACHYON_TAILSCALE_DEV_BYPASS=true`
 - For production behind Tailscale Serve, keep `TACHYON_TAILSCALE_DEV_BYPASS=false` and set `TACHYON_TAILSCALE_ALLOWED_LOGINS=you@example.com`
 
 ### 3. Run Migrations & Start the Daemon
+
+From `crates/tachyon-server`:
 
 ```bash
 # Run database migrations (SQLite WAL by default)

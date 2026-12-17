@@ -74,6 +74,7 @@ pub fn configure() -> ApplicationBuilder {
                 });
         })
         .booted(|app| async move {
+            crate::config::database::ensure_sqlite_parent_directories(&app.config().database)?;
             actions::bootstrap_local_node_if_ready().await?;
             let live_secret = app.resolve::<LiveWebhookSecret>().await?;
             actions::reload_live_webhook_secret_if_ready(&live_secret).await
