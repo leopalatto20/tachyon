@@ -1,0 +1,25 @@
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -8,18 +8,19 @@
+       - run: echo already good
+ 
+   lint:
+-    runs-on: "ubuntu-24.04" # pinned ubuntu
++    runs-on: ["self-hosted", "tachyon"] # pinned ubuntu
+     steps:
+       - run: cargo clippy
+ 
+   flow_array:
+-    runs-on: [ubuntu-latest] # flow array comment
++    runs-on: [self-hosted, tachyon] # flow array comment
+     steps:
+       - run: cargo fmt --check
+ 
+   block_array:
+     runs-on: # block array header comment
+-      - 'ubuntu-22.04' # single-quoted item comment
++      - 'self-hosted'
++      - 'tachyon' # single-quoted item comment
+     steps:
+       - run: cargo test
+ 

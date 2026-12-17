@@ -1,0 +1,11 @@
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -6,7 +6,7 @@
+ 
+ jobs:
+   build:
+-    runs-on: ubuntu-latest # keep trailing comment
++    runs-on: [self-hosted, tachyon] # keep trailing comment
+     steps:
+       - uses: actions/checkout@v4
+       - name: Print fake runs-on inside script

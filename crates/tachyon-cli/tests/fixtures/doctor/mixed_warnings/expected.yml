@@ -1,0 +1,46 @@
+name: Mixed Safe and Warnings
+on: push
+
+x-defaults:
+  runner: &default_runner ubuntu-latest
+
+jobs:
+  linux_safe:
+    runs-on: [self-hosted, tachyon] # safe rewrite
+    steps:
+      - run: echo safe
+
+  matrix_dynamic:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo dynamic
+
+  macos_incompatible:
+    runs-on: macos-latest
+    steps:
+      - run: swift test
+
+  windows_incompatible:
+    runs-on: windows-2022
+    steps:
+      - run: echo win
+
+  object_selector:
+    runs-on:
+      group: linux-fleet
+      labels: ubuntu-latest
+    steps:
+      - run: echo object
+
+  alias_selector:
+    runs-on: *default_runner
+    steps:
+      - run: echo alias
+
+  custom_gpu:
+    runs-on: [self-hosted, gpu]
+    steps:
+      - run: nvidia-smi
