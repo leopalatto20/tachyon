@@ -4,8 +4,8 @@ Welcome to the Tachyon documentation hub.
 
 ## Guides & References
 
-- **[Project Overview & Quick Start](../README.md)** — What Tachyon is, architecture overview, trust-zone surfaces, quick start, CLI/API reference, and configuration.
-- **[`tachyon-server` Guide](../crates/tachyon-server/README.md)** — Server daemon, HTTP trust-zone surfaces, Docker driver, and local development.
+- **[Project Overview & Quick Start](../README.md)** — What Tachyon is, architecture overview, trust-zone surfaces, transparent NVMe `actions/cache`, live SSE logs, quick start, dual-audience CLI (`repo doctor`, `poll`, `logs`, `runs`, `host`, `cache`), REST API reference, and configuration.
+- **[`tachyon-server` Guide](../crates/tachyon-server/README.md)** — Server daemon, HTTP trust-zone surfaces, HTTPS `CONNECT` proxy, NVMe `actions/cache` server, live SSE log pipeline, host telemetry, Docker driver, and local development.
 - **[Workspace & Engineering Guide](../AGENTS.md)** — Workspace map, mechanically enforced golden paths, and verification commands.
 
 ## Architecture Decision Records (ADRs)
