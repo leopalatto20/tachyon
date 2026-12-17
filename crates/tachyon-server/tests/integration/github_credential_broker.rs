@@ -501,6 +501,11 @@ async fn manifest_flow_enforces_csrf_state_populates_funnel_webhook_is_idempoten
         started.manifest.hook_attributes.url,
         "https://tachyon.tailnet.ts.net/webhooks/github"
     );
+    assert_eq!(
+        started.manifest.default_events,
+        vec!["workflow_job".to_owned(), "workflow_run".to_owned()],
+        "GitHub rejects `installation` and `installation_repositories` in manifest default_events"
+    );
     assert!(started.action_url.contains(&format!(
         "/organizations/acme-org/settings/apps/new?state={}",
         started.state
