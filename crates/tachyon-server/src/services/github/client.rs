@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::config::github::{DEFAULT_GITHUB_API_BASE_URL, GITHUB_API_VERSION};
 use crate::services::github::error::GitHubError;
-use crate::support::SecretString;
+use crate::support::{GitHubInstallationId, GitHubRepoId, SecretString};
 
 const GITHUB_API_VERSION_HEADER: &str = "x-github-api-version";
 const GITHUB_RATELIMIT_REMAINING_HEADER: &str = "x-ratelimit-remaining";
@@ -27,14 +27,14 @@ pub enum ConditionalResponse<T> {
 /// Optional least-privilege attenuation scope for an installation access token.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TokenScope {
-    pub repository_ids: BTreeSet<i64>,
+    pub repository_ids: BTreeSet<GitHubRepoId>,
     pub permissions: BTreeMap<String, String>,
 }
 
 impl TokenScope {
     #[must_use]
     pub fn for_repository_permissions(
-        repository_id: Option<i64>,
+        repository_id: Option<GitHubRepoId>,
         permissions: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> Self {
         let mut repository_ids = BTreeSet::new();
@@ -251,7 +251,7 @@ impl GitHubClient {
     pub async fn create_installation_access_token(
         &self,
         app_jwt: &SecretString,
-        installation_id: i64,
+        installation_id: GitHubInstallationId,
         scope: &TokenScope,
     ) -> Result<InstallationAccessToken, GitHubError> {
         let url = self.endpoint(&format!("/app/installations/{installation_id}/access_tokens"))?;
@@ -260,7 +260,7 @@ impl GitHubClient {
         } else {
             let payload = AccessTokenRequest {
                 repository_ids: (!scope.repository_ids.is_empty())
-                    .then(|| scope.repository_ids.iter().copied().collect()),
+                    .then(|| scope.repository_ids.iter().map(|id| id.get()).collect()),
                 permissions: (!scope.permissions.is_empty()).then(|| scope.permissions.clone()),
             };
             Some(serde_json::to_vec(&payload).map_err(|err| GitHubError::InvalidResponse(err.to_string()))?)

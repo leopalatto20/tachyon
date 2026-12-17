@@ -4,17 +4,17 @@ use http::StatusCode;
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use serde_json::{Map, Value};
-use tachyon_shared::{
-    ApiErrorCode, ApiErrorResponse, AvailableRepositoryResponse, RegisterRepositoryRequest, RepositoryResponse,
-};
+use tachyon_shared::{ApiErrorCode, AvailableRepositoryResponse, RegisterRepositoryRequest, RepositoryResponse};
 use thiserror::Error;
 
 use crate::actions::installations::{InstallationSnapshot, suspend_installation, upsert_installation};
 use crate::models::{GithubInstallation, Repository, WorkflowJob, WorkflowJobStatus};
 use crate::services::github::{GitHubCredentialBroker, GitHubError, GitHubRepositorySummary};
+use crate::support::{
+    GitHubInstallationId, GitHubRepoId, LocalInstallationId, NonEmptyString, RunnerLabels, lock_repository_row,
+    write_transaction,
+};
 
-const MAX_LABELS: usize = 32;
-const MAX_LABEL_LENGTH: usize = 100;
 const MAX_CONCURRENCY_RANGE: std::ops::RangeInclusive<i32> = 1..=64;
 const TIMEOUT_SECONDS_RANGE: std::ops::RangeInclusive<i32> = 60..=432_000;
 const MAX_EXTRA_ENV_VARS: usize = 100;
@@ -43,10 +43,9 @@ pub enum RepositoryError {
     Internal(String),
 }
 
-impl RepositoryError {
-    #[must_use]
-    pub fn status_and_payload(&self) -> (StatusCode, ApiErrorResponse) {
-        let (status, code) = match self {
+impl laravel::http::IntoResponse for RepositoryError {
+    fn into_response(self) -> laravel::http::Response {
+        let (status, code) = match &self {
             Self::NotFound => (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
             Self::MalformedBody(_) => (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest),
             Self::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, ApiErrorCode::InvalidRequest),
@@ -54,7 +53,7 @@ impl RepositoryError {
             Self::Upstream(_) => (StatusCode::BAD_GATEWAY, ApiErrorCode::Internal),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, ApiErrorCode::Internal),
         };
-        (status, ApiErrorResponse::new(code, self.to_string()))
+        crate::http::api::ApiError::new(status, code, self.to_string()).into_response()
     }
 }
 
@@ -77,20 +76,20 @@ impl From<GitHubError> for RepositoryError {
 /// List registered repositories with redacted `extra_env` metadata.
 pub async fn list_repositories() -> Result<Vec<RepositoryResponse>, RepositoryError> {
     let repositories = Repository::query().order_by(Repository::full_name.asc()).get().await?;
-    let installations: HashMap<i64, i64> = GithubInstallation::query()
+    let installations: HashMap<LocalInstallationId, GitHubInstallationId> = GithubInstallation::query()
         .get()
         .await?
         .into_iter()
-        .map(|installation| (installation.id, installation.github_installation_id))
+        .map(|installation| (installation.local_id(), installation.external_id()))
         .collect();
 
     Ok(repositories
         .iter()
         .map(|repository| {
             let github_installation_id = installations
-                .get(&repository.github_installation_id)
+                .get(&repository.local_installation_id())
                 .copied()
-                .unwrap_or_default();
+                .unwrap_or(GitHubInstallationId::new(0));
             repository_response(repository, github_installation_id)
         })
         .collect())
@@ -109,7 +108,7 @@ pub async fn sync_available_repositories(
     let mut active = Vec::new();
     let mut seen = HashSet::new();
     for summary in &summaries {
-        seen.insert(summary.id);
+        seen.insert(GitHubInstallationId::new(summary.id));
         let installation = upsert_installation(InstallationSnapshot::from_summary(summary), broker).await?;
         if installation.suspended_at.is_none() {
             active.push(installation);
@@ -121,23 +120,23 @@ pub async fn sync_available_repositories(
         .get()
         .await?
         .into_iter()
-        .filter(|installation| !seen.contains(&installation.github_installation_id));
+        .filter(|installation| !seen.contains(&installation.external_id()));
     for installation in vanished {
-        suspend_installation(installation.github_installation_id, broker).await?;
+        suspend_installation(installation.external_id(), broker).await?;
     }
 
-    let mut registered: HashMap<i64, Repository> = Repository::query()
+    let mut registered: HashMap<GitHubRepoId, Repository> = Repository::query()
         .get()
         .await?
         .into_iter()
-        .map(|repository| (repository.github_repo_id, repository))
+        .map(|repository| (repository.external_repo_id(), repository))
         .collect();
 
     let mut available = Vec::new();
     let mut listed_installations = HashSet::new();
     for installation in active {
         let repositories = match broker
-            .current_installation_repositories(installation.github_installation_id)
+            .current_installation_repositories(installation.external_id())
             .await
         {
             Ok(repositories) => repositories,
@@ -147,16 +146,18 @@ pub async fn sync_available_repositories(
             }
             Err(error) => return Err(error.into()),
         };
-        listed_installations.insert(installation.id);
+        listed_installations.insert(installation.local_id());
 
         for summary in repositories {
-            let local = match registered.remove(&summary.id) {
-                Some(repository) => Some(refresh_repository_metadata(repository, &summary, installation.id).await?),
+            let local = match registered.remove(&GitHubRepoId::new(summary.id)) {
+                Some(repository) => {
+                    Some(refresh_repository_metadata(repository, &summary, installation.local_id()).await?)
+                }
                 None => None,
             };
             available.push(available_repository(
                 &summary,
-                installation.github_installation_id,
+                installation.external_id(),
                 local.as_ref(),
             ));
         }
@@ -164,7 +165,7 @@ pub async fn sync_available_repositories(
 
     let unreachable: Vec<i64> = registered
         .into_values()
-        .filter(|repository| repository.enabled && listed_installations.contains(&repository.github_installation_id))
+        .filter(|repository| repository.enabled && listed_installations.contains(&repository.local_installation_id()))
         .map(|repository| repository.id)
         .collect();
     if !unreachable.is_empty() {
@@ -180,35 +181,12 @@ pub async fn register_repository(
     broker: &GitHubCredentialBroker,
     input: RegisterRepositoryRequest,
 ) -> Result<RepositoryResponse, RepositoryError> {
-    let full_name = input
-        .full_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    if input.github_repo_id.is_none() && full_name.is_none() {
-        return Err(RepositoryError::Invalid(
-            "either `github_repo_id` or `full_name` is required".to_owned(),
-        ));
-    }
-
-    let labels = normalize_labels(input.labels.unwrap_or_default())?;
-    let max_concurrency = validate_max_concurrency(input.max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY))?;
-    let timeout_seconds = validate_timeout_seconds(input.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS))?;
-    let extra_env = match input.extra_env {
-        Some(env) => validate_extra_env(env.into_iter().collect())?,
-        None => HashMap::new(),
-    };
+    let parsed = ParsedRegisterRepository::parse(input)?;
 
     let available = sync_available_repositories(broker).await?;
     let target = available
         .into_iter()
-        .find(|candidate| {
-            input.github_repo_id.is_none_or(|id| candidate.github_repo_id == id)
-                && full_name
-                    .as_deref()
-                    .is_none_or(|name| candidate.full_name.eq_ignore_ascii_case(name))
-        })
+        .find(|candidate| parsed.matches_candidate(candidate))
         .ok_or_else(|| {
             RepositoryError::Invalid(
                 "repository is not accessible through any active GitHub App installation".to_owned(),
@@ -229,7 +207,7 @@ pub async fn register_repository(
         .ok_or(RepositoryError::NotFound)?;
 
     let repository = create!(Repository {
-        github_installation_id: installation.id,
+        github_installation_id: installation.local_id().get(),
         github_repo_id: target.github_repo_id,
         owner: target.owner,
         name: target.name,
@@ -237,11 +215,11 @@ pub async fn register_repository(
         default_branch: target.default_branch,
         is_private: target.is_private,
         enabled: true,
-        docker_enabled: input.docker_enabled.unwrap_or(false),
-        timeout_seconds,
-        max_concurrency,
-        labels_json: Json(labels),
-        extra_env_enc: (!extra_env.is_empty()).then_some(extra_env),
+        docker_enabled: parsed.docker_enabled,
+        timeout_seconds: parsed.timeout_seconds,
+        max_concurrency: parsed.max_concurrency,
+        labels_json: Json(parsed.labels.into_vec()),
+        extra_env_enc: (!parsed.extra_env.is_empty()).then_some(parsed.extra_env),
     })
     .await
     .map_err(|error| {
@@ -252,7 +230,7 @@ pub async fn register_repository(
         }
     })?;
 
-    Ok(repository_response(&repository, installation.github_installation_id))
+    Ok(repository_response(&repository, installation.external_id()))
 }
 
 /// Apply an RFC 7396 JSON merge patch to a repository's configuration.
@@ -276,13 +254,16 @@ pub async fn patch_repository(id: i64, patch: Value) -> Result<RepositoryRespons
     for (field, value) in fields {
         changes = match field.as_str() {
             "labels" => {
-                let labels =
-                    match value {
-                        Value::Null => Vec::new(),
-                        other => normalize_labels(serde_json::from_value(other).map_err(|_| {
-                            RepositoryError::Invalid("`labels` must be an array of strings".to_owned())
-                        })?)?,
-                    };
+                let labels = match value {
+                    Value::Null => Vec::new(),
+                    other => {
+                        let raw: Vec<String> = serde_json::from_value(other)
+                            .map_err(|_| RepositoryError::Invalid("`labels` must be an array of strings".to_owned()))?;
+                        RunnerLabels::parse(raw)
+                            .map_err(|err| RepositoryError::Invalid(err.to_string()))?
+                            .into_vec()
+                    }
+                };
                 changes.labels_json(Json(labels))
             }
             "max_concurrency" => changes.max_concurrency(validate_max_concurrency(patch_integer(&field, &value)?)?),
@@ -323,7 +304,7 @@ pub async fn set_repository_enabled(id: i64, enabled: bool) -> Result<Repository
     let mut repository = find_repository(id).await?;
 
     if enabled {
-        let installation = GithubInstallation::find(repository.github_installation_id).await?;
+        let installation = GithubInstallation::find(repository.local_installation_id().get()).await?;
         if installation.is_none_or(|installation| installation.suspended_at.is_some()) {
             return Err(RepositoryError::Conflict(
                 "repository's GitHub App installation is suspended; unsuspend it on GitHub first".to_owned(),
@@ -346,11 +327,8 @@ pub async fn remove_repository(id: i64) -> Result<(), RepositoryError> {
     let repository = find_repository(id).await?;
     let repository_id = repository.id;
 
-    // Taking the write lock before counting keeps a concurrent webhook from admitting a job between the check and the delete...
-    let active_jobs = db::transaction(async |_| {
-        db::query!("UPDATE repositories SET updated_at = updated_at WHERE id = {repository_id}")
-            .update()
-            .await?;
+    let active_jobs = write_transaction(async |_| {
+        lock_repository_row(repository_id).await?;
         let active_jobs = WorkflowJob::query()
             .filter(WorkflowJob::repository_id.eq(repository_id))
             .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
@@ -371,9 +349,12 @@ pub async fn remove_repository(id: i64) -> Result<(), RepositoryError> {
     Ok(())
 }
 
-/// Redacted response DTO; `github_installation_id` is GitHub's installation id, not the local row id.
+/// Redacted response DTO; `github_installation_id` is GitHub's external installation ID.
 #[must_use]
-pub fn repository_response(repository: &Repository, github_installation_id: i64) -> RepositoryResponse {
+pub fn repository_response(
+    repository: &Repository,
+    github_installation_id: GitHubInstallationId,
+) -> RepositoryResponse {
     let mut extra_env_keys: Vec<String> = repository
         .extra_env_enc
         .as_ref()
@@ -384,7 +365,7 @@ pub fn repository_response(repository: &Repository, github_installation_id: i64)
     RepositoryResponse {
         id: repository.id,
         github_repo_id: repository.github_repo_id,
-        github_installation_id,
+        github_installation_id: github_installation_id.get(),
         owner: repository.owner.clone(),
         name: repository.name.clone(),
         full_name: repository.full_name.clone(),
@@ -401,11 +382,61 @@ pub fn repository_response(repository: &Repository, github_installation_id: i64)
     }
 }
 
+struct ParsedRegisterRepository {
+    github_repo_id: Option<GitHubRepoId>,
+    full_name: Option<NonEmptyString>,
+    labels: RunnerLabels,
+    max_concurrency: i32,
+    timeout_seconds: i32,
+    docker_enabled: bool,
+    extra_env: HashMap<String, String>,
+}
+
+impl ParsedRegisterRepository {
+    fn parse(input: RegisterRepositoryRequest) -> Result<Self, RepositoryError> {
+        let github_repo_id = input.github_repo_id.map(GitHubRepoId::new);
+        let full_name = NonEmptyString::parse_optional(input.full_name.as_deref());
+        if github_repo_id.is_none() && full_name.is_none() {
+            return Err(RepositoryError::Invalid(
+                "either `github_repo_id` or `full_name` is required".to_owned(),
+            ));
+        }
+
+        let labels = RunnerLabels::parse(input.labels.unwrap_or_default())
+            .map_err(|err| RepositoryError::Invalid(err.to_string()))?;
+        let max_concurrency = validate_max_concurrency(input.max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY))?;
+        let timeout_seconds = validate_timeout_seconds(input.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS))?;
+        let extra_env = match input.extra_env {
+            Some(env) => validate_extra_env(env.into_iter().collect())?,
+            None => HashMap::new(),
+        };
+
+        Ok(Self {
+            github_repo_id,
+            full_name,
+            labels,
+            max_concurrency,
+            timeout_seconds,
+            docker_enabled: input.docker_enabled.unwrap_or(false),
+            extra_env,
+        })
+    }
+
+    fn matches_candidate(&self, candidate: &AvailableRepositoryResponse) -> bool {
+        self.github_repo_id
+            .is_none_or(|id| candidate.github_repo_id == id.get())
+            && self
+                .full_name
+                .as_ref()
+                .is_none_or(|name| candidate.full_name.eq_ignore_ascii_case(name.as_str()))
+    }
+}
+
 async fn describe(repository: &Repository) -> Result<RepositoryResponse, RepositoryError> {
-    let github_installation_id = GithubInstallation::find(repository.github_installation_id)
+    let github_installation_id = GithubInstallation::find(repository.local_installation_id().get())
         .await?
-        .map(|installation| installation.github_installation_id)
-        .unwrap_or_default();
+        .map(|installation| installation.external_id())
+        .unwrap_or(GitHubInstallationId::new(0));
     Ok(repository_response(repository, github_installation_id))
 }
 
@@ -416,7 +447,7 @@ async fn find_repository(id: i64) -> Result<Repository, RepositoryError> {
 async fn refresh_repository_metadata(
     mut repository: Repository,
     summary: &GitHubRepositorySummary,
-    installation_id: i64,
+    installation_id: LocalInstallationId,
 ) -> Result<Repository, RepositoryError> {
     let default_branch = summary
         .default_branch
@@ -427,7 +458,7 @@ async fn refresh_repository_metadata(
         && repository.full_name == summary.full_name
         && repository.default_branch == default_branch
         && repository.is_private == summary.private
-        && repository.github_installation_id == installation_id;
+        && repository.local_installation_id() == installation_id;
     if unchanged {
         return Ok(repository);
     }
@@ -438,7 +469,7 @@ async fn refresh_repository_metadata(
         full_name: &summary.full_name,
         default_branch: default_branch,
         is_private: summary.private,
-        github_installation_id: installation_id,
+        github_installation_id: installation_id.get(),
     })
     .await?;
     Ok(repository)
@@ -446,12 +477,12 @@ async fn refresh_repository_metadata(
 
 fn available_repository(
     summary: &GitHubRepositorySummary,
-    github_installation_id: i64,
+    github_installation_id: GitHubInstallationId,
     local: Option<&Repository>,
 ) -> AvailableRepositoryResponse {
     AvailableRepositoryResponse {
         github_repo_id: summary.id,
-        github_installation_id,
+        github_installation_id: github_installation_id.get(),
         owner: summary.owner.login.clone(),
         name: summary.name.clone(),
         full_name: summary.full_name.clone(),
@@ -461,31 +492,6 @@ fn available_repository(
         repository_id: local.map(|repository| repository.id),
         enabled: local.map(|repository| repository.enabled),
     }
-}
-
-fn normalize_labels(raw: Vec<String>) -> Result<Vec<String>, RepositoryError> {
-    let mut seen = HashSet::new();
-    let mut labels = Vec::new();
-    for label in raw {
-        let trimmed = label.trim();
-        if trimmed.is_empty() {
-            return Err(RepositoryError::Invalid("labels must not be blank".to_owned()));
-        }
-        if trimmed.chars().count() > MAX_LABEL_LENGTH {
-            return Err(RepositoryError::Invalid(format!(
-                "labels must be at most {MAX_LABEL_LENGTH} characters"
-            )));
-        }
-        if seen.insert(trimmed.to_lowercase()) {
-            labels.push(trimmed.to_owned());
-        }
-    }
-    if labels.len() > MAX_LABELS {
-        return Err(RepositoryError::Invalid(format!(
-            "at most {MAX_LABELS} labels are allowed"
-        )));
-    }
-    Ok(labels)
 }
 
 fn validate_max_concurrency(value: i32) -> Result<i32, RepositoryError> {

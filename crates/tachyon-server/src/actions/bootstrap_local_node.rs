@@ -7,6 +7,7 @@ use laravel::model::{create, update};
 
 use crate::config::runner::RunnerConfig;
 use crate::models::{RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus};
+use crate::support::trim_non_empty;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostHardware {
@@ -76,11 +77,7 @@ pub async fn bootstrap_local_node() -> laravel::Result<BootstrapReport> {
 pub async fn bootstrap_local_node_with(options: &BootstrapOptions) -> laravel::Result<BootstrapReport> {
     let hardware = detect_host_hardware();
     let target_slots = i32::try_from(options.target_slots).unwrap_or(i32::MAX);
-    let node_name = options
-        .node_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+    let node_name = trim_non_empty(options.node_name.as_deref())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| hardware.hostname.clone());
     let labels = vec![

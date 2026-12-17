@@ -9,7 +9,7 @@ use laravel::model::create;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
+use tachyon_shared::ApiErrorCode;
 use thiserror::Error;
 
 use crate::actions::installations::{
@@ -22,6 +22,8 @@ use crate::models::{
 };
 use crate::services::JobCancellationRegistry;
 use crate::services::github::GitHubCredentialBroker;
+use crate::support::{GitHubInstallationId, trim_non_empty, write_transaction_with_attempts};
+pub use crate::support::{canonical_label, labels_satisfied};
 
 const PROJECTION_ATTEMPTS: u32 = 3;
 
@@ -56,19 +58,19 @@ pub enum WebhookError {
     Internal(String),
 }
 
-impl WebhookError {
-    #[must_use]
-    pub fn status_and_payload(&self) -> (StatusCode, ApiErrorResponse) {
-        match self {
-            Self::MissingEvent | Self::MalformedPayload { .. } => (
-                StatusCode::BAD_REQUEST,
-                ApiErrorResponse::new(ApiErrorCode::InvalidRequest, self.to_string()),
-            ),
+impl axum::response::IntoResponse for WebhookError {
+    fn into_response(self) -> axum::response::Response {
+        let (status, code, message) = match &self {
+            Self::MissingEvent | Self::MalformedPayload { .. } => {
+                (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest, self.to_string())
+            }
             Self::Internal(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                ApiErrorResponse::new(ApiErrorCode::Internal, "failed to process webhook"),
+                ApiErrorCode::Internal,
+                "failed to process webhook".to_owned(),
             ),
-        }
+        };
+        crate::http::api::ApiError::new(status, code, message).into_response()
     }
 }
 
@@ -85,10 +87,7 @@ pub async fn ingest_github_webhook(
     broker: &GitHubCredentialBroker,
     cancellations: &JobCancellationRegistry,
 ) -> Result<WebhookAck, WebhookError> {
-    let event = event
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(WebhookError::MissingEvent)?;
+    let event = trim_non_empty(event).ok_or(WebhookError::MissingEvent)?;
 
     match event {
         "workflow_job" => {
@@ -105,29 +104,6 @@ pub async fn ingest_github_webhook(
         }
         other => Ok(WebhookAck::ignored(other, None, "event_unhandled")),
     }
-}
-
-/// Canonical, case-insensitive form of a runner label (`X64` = `x86_64`, `ARM64` = `aarch64`).
-#[must_use]
-pub fn canonical_label(label: &str) -> String {
-    let lower = label.trim().to_lowercase();
-    match lower.as_str() {
-        "x86_64" | "amd64" => "x64".to_owned(),
-        "aarch64" => "arm64".to_owned(),
-        _ => lower,
-    }
-}
-
-/// Whether every requested job label is offered by the node or the repository (`job ⊆ node ∪ repo`).
-#[must_use]
-pub fn labels_satisfied(job_labels: &[String], node_labels: &[String], repo_labels: &[String]) -> bool {
-    let offered: std::collections::HashSet<String> = node_labels
-        .iter()
-        .chain(repo_labels)
-        .map(|label| canonical_label(label))
-        .collect();
-
-    job_labels.iter().all(|label| offered.contains(&canonical_label(label)))
 }
 
 impl WebhookAck {
@@ -269,7 +245,7 @@ async fn ingest_workflow_job(
         return Ok(WebhookAck::ignored(EVENT, Some(action), reason));
     }
 
-    let projection = db::transaction_with_attempts(PROJECTION_ATTEMPTS, async |_| {
+    let projection = write_transaction_with_attempts(PROJECTION_ATTEMPTS, async |_| {
         project_workflow_job(&repository, &payload, &observation, !tracked).await
     })
     .await?;
@@ -363,9 +339,6 @@ async fn admission_refusal(repository: &Repository, job_labels: &[String]) -> la
 }
 
 /// Project one delivery inside a single write transaction.
-///
-/// The framework opens SQLite transactions with a deferred `BEGIN`, so the first statement is a
-/// write: it takes the write lock up front (as `BEGIN IMMEDIATE` would) before anything is read...
 async fn project_workflow_job(
     repository: &Repository,
     payload: &WorkflowJobEvent,
@@ -724,7 +697,7 @@ struct RepositoryRef {
 impl InstallationPayload {
     fn snapshot(&self, suspended_at: Option<Timestamp>) -> InstallationSnapshot {
         InstallationSnapshot {
-            github_installation_id: self.id,
+            github_installation_id: GitHubInstallationId::new(self.id),
             account_login: self.account.login.clone(),
             account_type: account_type_from_github(self.account.account_type.as_deref().unwrap_or("Organization")),
             target_id: self.account.id,
@@ -759,10 +732,10 @@ async fn ingest_installation(
                 .and_then(parse_github_timestamp)
                 .unwrap_or_else(|| laravel::now().timestamp());
             upsert_installation(installation.snapshot(Some(suspended_at)), broker).await?;
-            suspend_installation(installation.id, broker).await?;
+            suspend_installation(GitHubInstallationId::new(installation.id), broker).await?;
         }
         "deleted" => {
-            suspend_installation(installation.id, broker).await?;
+            suspend_installation(GitHubInstallationId::new(installation.id), broker).await?;
         }
         _ => return Ok(WebhookAck::ignored(EVENT, Some(action), "action_unhandled")),
     }

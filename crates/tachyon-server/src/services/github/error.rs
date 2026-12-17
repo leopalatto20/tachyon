@@ -3,10 +3,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::services::github::jwt::JwtError;
-use crate::support::EnvelopeError;
+use crate::support::{EnvelopeError, GitHubInstallationId};
 
 /// Typed errors returned by Tachyon's GitHub REST client and credential broker.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum GitHubError {
     #[error("GitHub App is not configured")]
     AppNotConfigured,
@@ -23,7 +23,10 @@ pub enum GitHubError {
     #[error("GitHub HTTP transport error: {0}")]
     HttpTransport(String),
     #[error("GitHub installation {installation_id} is suspended or inaccessible (HTTP {status})")]
-    InstallationSuspended { installation_id: i64, status: u16 },
+    InstallationSuspended {
+        installation_id: GitHubInstallationId,
+        status: u16,
+    },
     #[error("GitHub API rate limit exceeded")]
     RateLimited { retry_after: Option<Duration> },
     #[error("GitHub API returned unexpected status {status}: {message}")]
