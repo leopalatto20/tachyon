@@ -16,6 +16,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::cache::CacheConfig;
 use crate::config::docker::DockerConfig;
+use crate::config::logs::LogsConfig;
 use crate::config::runner::RunnerConfig;
 use crate::http::surfaces::{BoundListeners, SurfaceRouters, serve_surfaces_with_grace};
 use crate::models::{RunnerNode, RunnerNodeStatus};
@@ -24,7 +25,7 @@ use crate::services::docker::{
     SharedContainerDriver, reconcile_abandoned_db_state, run_boot_reconciliation,
 };
 use crate::services::worker_pool::{WorkerPoolConfig, run_embedded_worker_pool};
-use crate::services::{CacheService, DaemonRuntime};
+use crate::services::{CacheService, DaemonRuntime, LogService};
 use crate::support::write_transaction;
 
 /// Options controlling [`run_supervised_daemon`].
@@ -141,6 +142,17 @@ pub async fn run_supervised_daemon(
         let evictor_drain = runtime.drain_token();
         tracker.spawn(async move {
             run_cache_evictor_loop(cache, interval, evictor_drain).await;
+        });
+    }
+
+    // 4c. Periodic in-process NVMe job log retention pruning loop (default every 1h).
+    {
+        let logs = (*app.resolve::<LogService>().await).clone();
+        logs.attach_app(app.clone());
+        let interval = app.config().section::<LogsConfig>().prune_interval();
+        let prune_drain = runtime.drain_token();
+        tracker.spawn(async move {
+            run_log_retention_loop(logs, interval, prune_drain).await;
         });
     }
 
@@ -466,6 +478,37 @@ async fn run_cache_evictor_loop(cache: CacheService, interval: Duration, drain_t
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "Periodic NVMe cache evictor pass failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_log_retention_loop(logs: LogService, interval: Duration, drain_token: CancellationToken) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip immediate tick at startup; periodic ticks run on `interval`.
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = drain_token.cancelled() => break,
+            _ = ticker.tick() => {
+                match logs.prune_expired(None) {
+                    Ok(report) => {
+                        if report.removed_files > 0 {
+                            tracing::info!(
+                                removed_files = report.removed_files,
+                                reclaimed_bytes = report.reclaimed_bytes,
+                                retained_files = report.retained_files,
+                                "Periodic NVMe job log retention prune removed expired logs"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Periodic NVMe job log retention prune failed");
                     }
                 }
             }

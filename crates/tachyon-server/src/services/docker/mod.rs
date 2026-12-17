@@ -6,9 +6,9 @@ pub mod spec;
 
 pub use cache::{CacheSharingMode, TargetPlatform, WarmCacheKind, WarmCacheLayout, WarmCacheMount};
 pub use driver::{
-    BollardContainerDriver, ContainerDriver, ContainerRunOutcome, DockerDriverError, DynContainerDriver,
-    JobContainerDriver, SharedContainerDriver, StopOutcome, run_ephemeral_container,
-    run_ephemeral_container_with_registry,
+    BollardContainerDriver, ContainerDriver, ContainerLogChunk, ContainerLogStream, ContainerRunOutcome,
+    DockerDriverError, DynContainerDriver, JobContainerDriver, SharedContainerDriver, StopOutcome,
+    run_ephemeral_container, run_ephemeral_container_with_logs, run_ephemeral_container_with_registry,
 };
 pub use fencing::{
     ActiveLease, BootFencer, ContainerLabels, FencingToken, LABEL_FENCING_TOKEN, LABEL_JOB_ID, LABEL_MANAGED_BY,

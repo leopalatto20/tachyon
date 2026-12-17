@@ -16,6 +16,7 @@ pub enum JobEventType {
     LogChunk,
     StepStarted,
     StepCompleted,
+    StepFailed,
     Error,
     Metric,
 }

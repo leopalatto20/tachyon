@@ -8,7 +8,7 @@ use laravel::queue::{Attempt, Queueable, job};
 use laravel::time::Timestamp;
 use tokio_util::sync::CancellationToken;
 
-use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
+use crate::actions::job_events::{PendingJobEvent, conclusion_label, record_dedup_job_event};
 use crate::config::docker::DockerConfig;
 use crate::config::runner::RunnerConfig;
 use crate::config::surfaces::SurfacesConfig;
@@ -19,10 +19,11 @@ use crate::models::{
 };
 use crate::services::docker::{
     BootFencer, ContainerLabels, ContainerRunOutcome, ContainerSpec, DockerCapability, FencingToken,
-    JobContainerDriver, ProxyInjection, ResourceLimits, TargetPlatform, WarmCacheLayout, run_ephemeral_container,
+    JobContainerDriver, ProxyInjection, ResourceLimits, TargetPlatform, WarmCacheLayout,
+    run_ephemeral_container_with_logs,
 };
 use crate::services::github::{GenerateJitConfigRequest, GitHubCredentialBroker, GitHubError};
-use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification};
+use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification, LogService};
 use crate::support::{
     GitHubInstallationId, NonEmptyString, RunnerSlotId, SecretString, WorkflowJobId, write_transaction,
     write_transaction_with_attempts,
@@ -67,6 +68,16 @@ pub enum WorkflowDisposition {
     FailPermanent(String),
 }
 
+/// Resolved application services needed to execute a single [`RunJobWorkflow`] attempt.
+pub struct WorkflowServices<'a> {
+    pub broker: &'a GitHubCredentialBroker,
+    pub cancellations: &'a JobCancellationRegistry,
+    pub fencer: &'a BootFencer,
+    pub runtime: &'a DaemonRuntime,
+    pub drivers: &'a JobContainerDriver,
+    pub logs: Option<&'a LogService>,
+}
+
 impl RunJobWorkflow {
     /// Execute one attempt of `RunJobWorkflow` against the resolved application services.
     pub async fn execute(
@@ -78,6 +89,36 @@ impl RunJobWorkflow {
         runtime: &DaemonRuntime,
         drivers: &JobContainerDriver,
     ) -> laravel::Result<WorkflowDisposition> {
+        Self::execute_with_services(
+            workflow_job_id,
+            attempt_number,
+            WorkflowServices {
+                broker,
+                cancellations,
+                fencer,
+                runtime,
+                drivers,
+                logs: None,
+            },
+        )
+        .await
+    }
+
+    /// Execute one attempt of `RunJobWorkflow` with full [`WorkflowServices`] (including optional
+    /// [`LogService`] secret masking, container `StdOut`/`StdErr` fallback ingestion, and SSE hub eviction).
+    pub async fn execute_with_services(
+        workflow_job_id: i64,
+        attempt_number: u32,
+        services: WorkflowServices<'_>,
+    ) -> laravel::Result<WorkflowDisposition> {
+        let WorkflowServices {
+            broker,
+            cancellations,
+            fencer,
+            runtime,
+            drivers,
+            logs,
+        } = services;
         let app_config = laravel::config();
         let runner_config = app_config.section::<RunnerConfig>();
         let docker_config = app_config.section::<DockerConfig>();
@@ -136,6 +177,9 @@ impl RunJobWorkflow {
                     "non-retryable pre-lease error; failing workflow job fast"
                 );
                 fail_unleased_job(workflow_job_id, &reason, events).await?;
+                if let Some(log_service) = logs {
+                    log_service.complete_job(workflow_job_id, "failed", Some("failure"));
+                }
                 return Ok(WorkflowDisposition::FailPermanent(reason));
             }
             LeaseAttempt::Leased(leased) => leased,
@@ -159,22 +203,46 @@ impl RunJobWorkflow {
         let execution = execute_leased_job(
             &leased,
             job_cancel,
-            broker,
-            runtime,
-            drivers,
+            WorkflowServices {
+                broker,
+                cancellations,
+                fencer,
+                runtime,
+                drivers,
+                logs,
+            },
             runner_config,
             docker_config,
         )
         .await;
 
         let elapsed_ms = i64::try_from(started_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let final_status = match execution.status {
+            WorkflowJobStatus::Cancelled => "cancelled",
+            WorkflowJobStatus::Failed => "failed",
+            _ => "completed",
+        };
+        let final_conclusion = conclusion_label(execution.conclusion);
         let outcome = finalize_leased_job(&leased, execution, elapsed_ms, fencer, runtime).await?;
+        if let Some(log_service) = logs {
+            log_service.complete_job(leased.job.id, final_status, Some(final_conclusion));
+        }
 
         Ok(match outcome.non_retryable_error {
             Some(fatal_error) => WorkflowDisposition::FailPermanent(fatal_error),
             None => WorkflowDisposition::Settled,
         })
     }
+}
+
+/// Owned DI bundle injected into [`RunJobWorkflow::handle`] to keep the handler signature lean.
+#[derive(Clone)]
+pub struct WorkflowContext {
+    pub cancellations: JobCancellationRegistry,
+    pub fencer: BootFencer,
+    pub runtime: DaemonRuntime,
+    pub drivers: JobContainerDriver,
+    pub logs: LogService,
 }
 
 #[job(
@@ -188,19 +256,19 @@ impl RunJobWorkflow {
         self,
         attempt: &Attempt,
         broker: Inject<GitHubCredentialBroker>,
-        cancellations: Inject<JobCancellationRegistry>,
-        fencer: Inject<BootFencer>,
-        runtime: Inject<DaemonRuntime>,
-        drivers: Inject<JobContainerDriver>,
+        ctx: Inject<WorkflowContext>,
     ) -> laravel::Result<()> {
-        match Self::execute(
+        match Self::execute_with_services(
             self.workflow_job_id,
             attempt.number(),
-            &broker,
-            &cancellations,
-            &fencer,
-            &runtime,
-            &drivers,
+            WorkflowServices {
+                broker: &broker,
+                cancellations: &ctx.cancellations,
+                fencer: &ctx.fencer,
+                runtime: &ctx.runtime,
+                drivers: &ctx.drivers,
+                logs: Some(&ctx.logs),
+            },
         )
         .await?
         {
@@ -401,12 +469,17 @@ struct ExecutionOutcome {
 async fn execute_leased_job(
     leased: &LeasedSlot,
     job_cancel: CancellationToken,
-    broker: &GitHubCredentialBroker,
-    runtime: &DaemonRuntime,
-    drivers: &JobContainerDriver,
+    services: WorkflowServices<'_>,
     runner_config: &RunnerConfig,
     docker_config: &DockerConfig,
 ) -> ExecutionOutcome {
+    let WorkflowServices {
+        broker,
+        runtime,
+        drivers,
+        logs,
+        ..
+    } = services;
     // Re-check terminal status AFTER registering with JobCancellationRegistry to close the lost-wakeup race.
     match WorkflowJob::find(leased.job.id).await {
         Ok(Some(current)) if current.status.is_terminal() => {
@@ -534,14 +607,14 @@ async fn execute_leased_job(
         };
     }
 
-    let spec = match build_container_spec(
+    let (spec, injected_secrets) = match build_container_spec(
         leased,
         &jit_config.encoded_jit_config,
         remaining,
         docker_config,
         runtime,
     ) {
-        Ok(spec) => spec,
+        Ok(built) => built,
         Err(message) => {
             return ExecutionOutcome {
                 status: WorkflowJobStatus::Failed,
@@ -552,7 +625,12 @@ async fn execute_leased_job(
         }
     };
 
-    match run_ephemeral_container(&driver, &spec, effective_cancel).await {
+    if let Some(log_service) = logs {
+        log_service.register_job_secrets(leased.job.id, injected_secrets);
+    }
+    let log_sink = logs.map(|log_service| log_service.container_log_sink(leased.job.id));
+
+    match run_ephemeral_container_with_logs(&driver, &spec, effective_cancel, log_sink).await {
         Ok(ContainerRunOutcome::Exited(exit)) if exit.succeeded() => ExecutionOutcome {
             status: WorkflowJobStatus::Completed,
             conclusion: WorkflowJobConclusion::Success,
@@ -766,7 +844,7 @@ fn build_container_spec(
     remaining_timeout: Duration,
     docker_config: &DockerConfig,
     runtime: &DaemonRuntime,
-) -> Result<ContainerSpec, String> {
+) -> Result<(ContainerSpec, Vec<String>), String> {
     let image = NonEmptyString::parse(&docker_config.normalized_runner_image())
         .ok_or_else(|| "runner image configuration is empty".to_owned())?;
 
@@ -783,6 +861,8 @@ fn build_container_spec(
     let resources = ResourceLimits::from_host_memory(leased.node.total_memory_bytes, local_slots, docker_config);
     let docker_capability = DockerCapability::from_repository(&leased.repository, docker_config);
 
+    let mut injected_secrets = vec![encoded_jit_config.expose_secret().to_owned()];
+
     let mut spec = ContainerSpec::new(image, labels)
         .with_warm_caches(warm_caches)
         .with_resources(resources)
@@ -793,24 +873,26 @@ fn build_container_spec(
         .with_env("TACHYON_JOB_ID", leased.job.id.to_string())
         .with_env("TACHYON_SLOT_ID", leased.slot.id.to_string());
 
-    if let Some(proxy_injection) = build_proxy_injection(leased.job.id, remaining_timeout, runtime) {
+    if let Some((proxy_injection, raw_token)) = build_proxy_injection(leased.job.id, remaining_timeout, runtime) {
+        injected_secrets.push(raw_token.expose_secret().to_owned());
         spec = spec.with_proxy(proxy_injection);
     }
 
     if let Some(extra_env) = leased.repository.extra_env_enc.as_ref() {
         for (key, value) in &**extra_env {
+            injected_secrets.push(value.clone());
             spec = spec.with_env(key.clone(), value.clone());
         }
     }
 
-    Ok(spec)
+    Ok((spec, injected_secrets))
 }
 
 fn build_proxy_injection(
     workflow_job_id: i64,
     remaining_timeout: Duration,
     runtime: &DaemonRuntime,
-) -> Option<ProxyInjection> {
+) -> Option<(ProxyInjection, SecretString)> {
     let ca = runtime.proxy_ca().current()?;
     let app_config = laravel::config();
     let surfaces = app_config.section::<SurfacesConfig>();
@@ -830,11 +912,8 @@ fn build_proxy_injection(
     };
 
     let ingress_port = runtime.container_ingress_port().unwrap_or(surfaces.cache_port);
-    Some(ProxyInjection::for_container_ingress(
-        ca.ca_cert_path().to_path_buf(),
-        ingress_port,
-        &raw_token,
-    ))
+    let injection = ProxyInjection::for_container_ingress(ca.ca_cert_path().to_path_buf(), ingress_port, &raw_token);
+    Some((injection, raw_token))
 }
 
 fn build_jit_labels(leased: &LeasedSlot) -> Vec<String> {

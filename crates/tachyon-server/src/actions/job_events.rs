@@ -8,6 +8,19 @@ use serde_json::json;
 use crate::models::{JobEvent, JobEventLevel, JobEventType, WorkflowJob, WorkflowJobConclusion};
 use crate::services::JobEventNotification;
 
+/// Unified idempotency key for `step_started` events shared between Webhook Ingress and the Wire Tap pipeline.
+#[must_use]
+pub fn step_started_dedup_key(step_number: i64) -> String {
+    format!("step:{step_number}:started")
+}
+
+/// Unified idempotency key for terminal step events (`step_completed` / `step_failed`) shared
+/// between Webhook Ingress and the Wire Tap pipeline.
+#[must_use]
+pub fn step_terminal_dedup_key(step_number: i64) -> String {
+    format!("step:{step_number}:completed")
+}
+
 /// Event ready to be inserted into `job_events` inside an active write transaction.
 #[derive(Clone, Debug)]
 pub struct PendingJobEvent {
@@ -34,6 +47,68 @@ impl PendingJobEvent {
             }),
             occurred_at: laravel::now().timestamp(),
             dedup_key: "slot_assigned".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn step_started(step_number: i64, step_name: &str, occurred_at: Timestamp) -> Self {
+        Self {
+            event_type: JobEventType::StepStarted,
+            level: JobEventLevel::Info,
+            message: format!("Step {step_number} `{step_name}` started"),
+            payload: json!({
+                "number": step_number,
+                "name": step_name,
+                "status": "in_progress",
+                "conclusion": serde_json::Value::Null,
+            }),
+            occurred_at,
+            dedup_key: step_started_dedup_key(step_number),
+        }
+    }
+
+    #[must_use]
+    pub fn step_completed(step_number: i64, step_name: &str, conclusion: &str, occurred_at: Timestamp) -> Self {
+        let level = match conclusion {
+            "cancelled" => JobEventLevel::Warn,
+            _ => JobEventLevel::Info,
+        };
+        Self {
+            event_type: JobEventType::StepCompleted,
+            level,
+            message: format!("Step {step_number} `{step_name}` completed ({conclusion})"),
+            payload: json!({
+                "number": step_number,
+                "name": step_name,
+                "status": "completed",
+                "conclusion": conclusion,
+            }),
+            occurred_at,
+            dedup_key: step_terminal_dedup_key(step_number),
+        }
+    }
+
+    #[must_use]
+    pub fn step_failed(
+        step_number: i64,
+        step_name: &str,
+        conclusion: &str,
+        error_tail: Vec<String>,
+        occurred_at: Timestamp,
+    ) -> Self {
+        Self {
+            event_type: JobEventType::StepFailed,
+            level: JobEventLevel::Error,
+            message: format!("Step {step_number} `{step_name}` failed ({conclusion})"),
+            payload: json!({
+                "number": step_number,
+                "name": step_name,
+                "status": "completed",
+                "conclusion": conclusion,
+                "error_tail": error_tail,
+            }),
+            occurred_at,
+            dedup_key: step_terminal_dedup_key(step_number),
         }
     }
 

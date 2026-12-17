@@ -61,6 +61,8 @@ pub struct TestAppOptions {
     pub cache_dir: Option<std::path::PathBuf>,
     pub cache_max_bytes: Option<u64>,
     pub cache_capability_host: Option<String>,
+    pub logs_dir: Option<std::path::PathBuf>,
+    pub log_max_bytes_per_job: Option<u64>,
 }
 
 impl Default for TestAppOptions {
@@ -82,6 +84,8 @@ impl Default for TestAppOptions {
             cache_dir: None,
             cache_max_bytes: None,
             cache_capability_host: Some("127.0.0.1".to_owned()),
+            logs_dir: None,
+            log_max_bytes_per_job: None,
         }
     }
 }
@@ -100,6 +104,8 @@ pub struct TestApp {
     cleanup_proxy_ca_dir: bool,
     pub cache_dir: std::path::PathBuf,
     cleanup_cache_dir: bool,
+    pub logs_dir: std::path::PathBuf,
+    cleanup_logs_dir: bool,
     shutdown: Option<oneshot::Sender<()>>,
     server_handle: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -142,6 +148,9 @@ impl Drop for TestApp {
         }
         if self.cleanup_cache_dir {
             let _ = std::fs::remove_dir_all(&self.cache_dir);
+        }
+        if self.cleanup_logs_dir {
+            let _ = std::fs::remove_dir_all(&self.logs_dir);
         }
     }
 }
@@ -242,6 +251,22 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         envs.push(("TACHYON_CACHE_CAPABILITY_HOST", cap_host));
     }
 
+    let (logs_dir, cleanup_logs_dir) = match options.logs_dir {
+        Some(dir) => (dir, false),
+        None => (
+            std::env::temp_dir().join(format!(
+                "tachyon-test-logs-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            )),
+            true,
+        ),
+    };
+    envs.push(("TACHYON_LOGS_DIR", logs_dir.display().to_string()));
+    if let Some(max_bytes) = options.log_max_bytes_per_job {
+        envs.push(("TACHYON_LOG_MAX_BYTES_PER_JOB", max_bytes.to_string()));
+    }
+
     let application = app::testing::configure().with_envs(envs).create();
     application
         .boot()
@@ -281,6 +306,8 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         cleanup_proxy_ca_dir,
         cache_dir,
         cleanup_cache_dir,
+        logs_dir,
+        cleanup_logs_dir,
         shutdown: Some(shutdown_tx),
         server_handle: Some(server_handle),
     }

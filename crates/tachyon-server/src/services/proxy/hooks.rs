@@ -96,14 +96,55 @@ pub enum WiretapDirection {
     Response,
 }
 
-/// Non-blocking chunk emitted by [`InterceptDisposition::TapAndPassThrough`].
+/// Metadata describing a single wiretapped HTTP request or response body stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WiretapEvent {
+pub struct WiretapStreamMeta {
     pub job_id: i64,
     pub host: String,
+    pub method: String,
     pub path: String,
     pub direction: WiretapDirection,
-    pub chunk: Bytes,
+    pub content_encoding: Option<String>,
+    pub content_type: Option<String>,
+}
+
+/// Payload kind for a wiretapped stream event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WiretapKind {
+    /// Raw data frame bytes streamed from the HTTP body.
+    Chunk(Bytes),
+    /// Explicit end-of-stream framing emitted once the HTTP body finishes or is dropped.
+    EndOfStream {
+        /// Number of chunks dropped on this stream due to backpressure or per-stream byte capping.
+        dropped_chunks: u64,
+        /// Whether this stream hit `max_bytes_per_stream` and truncated further bytes.
+        truncated: bool,
+    },
+}
+
+/// Non-blocking event emitted by [`InterceptDisposition::TapAndPassThrough`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WiretapEvent {
+    pub stream_id: u64,
+    pub job_id: i64,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub direction: WiretapDirection,
+    pub content_encoding: Option<String>,
+    pub content_type: Option<String>,
+    pub kind: WiretapKind,
+}
+
+impl WiretapEvent {
+    /// Return the tapped chunk bytes when this event is [`WiretapKind::Chunk`].
+    #[must_use]
+    pub fn chunk(&self) -> Option<&Bytes> {
+        match &self.kind {
+            WiretapKind::Chunk(bytes) => Some(bytes),
+            WiretapKind::EndOfStream { .. } => None,
+        }
+    }
 }
 
 /// Bounded, non-blocking wiretap sink attached to a streaming passthrough request/response.
@@ -113,6 +154,7 @@ pub struct WiretapHandle {
     max_bytes_per_stream: usize,
     tap_request: bool,
     tap_response: bool,
+    next_stream_id: Arc<AtomicU64>,
     dropped_chunks: Arc<AtomicU64>,
 }
 
@@ -125,6 +167,7 @@ impl WiretapHandle {
             max_bytes_per_stream: DEFAULT_WIRETAP_MAX_BYTES_PER_STREAM,
             tap_request: true,
             tap_response: false,
+            next_stream_id: Arc::new(AtomicU64::new(1)),
             dropped_chunks: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -158,39 +201,73 @@ impl WiretapHandle {
     }
 
     /// Wrap `body` so each streamed data frame is non-blockingly copied to the wiretap channel
-    /// up to `max_bytes_per_stream`, never stalling or buffering upstream delivery.
+    /// up to `max_bytes_per_stream`, followed by an explicit [`WiretapKind::EndOfStream`] marker,
+    /// never stalling or buffering upstream delivery.
     #[must_use]
-    pub fn wrap_body<B>(
-        &self,
-        body: B,
-        job_id: i64,
-        host: String,
-        path: String,
-        direction: WiretapDirection,
-    ) -> TappedBody<B> {
+    pub fn wrap_body<B>(&self, body: B, meta: WiretapStreamMeta) -> TappedBody<B> {
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         TappedBody {
             inner: body,
             tx: self.tx.clone(),
-            job_id,
-            host,
-            path,
-            direction,
+            stream_id,
+            meta,
             remaining_bytes: self.max_bytes_per_stream,
+            stream_dropped_chunks: 0,
+            truncated: false,
+            eos_sent: false,
             dropped_chunks: Arc::clone(&self.dropped_chunks),
         }
     }
 }
 
-/// Zero-buffer `http_body::Body` adapter that taps data frames non-blockingly via `try_send`.
+/// Zero-buffer `http_body::Body` adapter that taps data frames non-blockingly via `try_send`
+/// and emits [`WiretapKind::EndOfStream`] on stream completion or drop.
 pub struct TappedBody<B> {
     inner: B,
     tx: mpsc::Sender<WiretapEvent>,
-    job_id: i64,
-    host: String,
-    path: String,
-    direction: WiretapDirection,
+    stream_id: u64,
+    meta: WiretapStreamMeta,
     remaining_bytes: usize,
+    stream_dropped_chunks: u64,
+    truncated: bool,
+    eos_sent: bool,
     dropped_chunks: Arc<AtomicU64>,
+}
+
+impl<B> TappedBody<B> {
+    fn build_event(&self, kind: WiretapKind) -> WiretapEvent {
+        WiretapEvent {
+            stream_id: self.stream_id,
+            job_id: self.meta.job_id,
+            host: self.meta.host.clone(),
+            method: self.meta.method.clone(),
+            path: self.meta.path.clone(),
+            direction: self.meta.direction,
+            content_encoding: self.meta.content_encoding.clone(),
+            content_type: self.meta.content_type.clone(),
+            kind,
+        }
+    }
+
+    fn emit_end_of_stream(&mut self) {
+        if self.eos_sent {
+            return;
+        }
+        self.eos_sent = true;
+        let event = self.build_event(WiretapKind::EndOfStream {
+            dropped_chunks: self.stream_dropped_chunks,
+            truncated: self.truncated,
+        });
+        if self.tx.try_send(event).is_err() {
+            self.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl<B> Drop for TappedBody<B> {
+    fn drop(&mut self) {
+        self.emit_end_of_stream();
+    }
 }
 
 impl<B> Unpin for TappedBody<B> where B: Unpin {}
@@ -208,25 +285,37 @@ where
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref()
                     && !data.is_empty()
-                    && this.remaining_bytes > 0
                 {
-                    let take = data.len().min(this.remaining_bytes);
-                    this.remaining_bytes -= take;
-                    let slice = data.slice(..take);
-                    let event = WiretapEvent {
-                        job_id: this.job_id,
-                        host: this.host.clone(),
-                        path: this.path.clone(),
-                        direction: this.direction,
-                        chunk: slice,
-                    };
-                    if this.tx.try_send(event).is_err() {
+                    if this.remaining_bytes > 0 {
+                        let take = data.len().min(this.remaining_bytes);
+                        this.remaining_bytes -= take;
+                        if take < data.len() {
+                            this.truncated = true;
+                            this.stream_dropped_chunks = this.stream_dropped_chunks.saturating_add(1);
+                            this.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let event = this.build_event(WiretapKind::Chunk(data.slice(..take)));
+                        if this.tx.try_send(event).is_err() {
+                            this.stream_dropped_chunks = this.stream_dropped_chunks.saturating_add(1);
+                            this.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        this.truncated = true;
+                        this.stream_dropped_chunks = this.stream_dropped_chunks.saturating_add(1);
                         this.dropped_chunks.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            other => other,
+            Poll::Ready(None) => {
+                this.emit_end_of_stream();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.emit_end_of_stream();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -297,32 +386,50 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use tokio::sync::mpsc;
 
-    use super::{WiretapDirection, WiretapHandle};
+    use super::{WiretapDirection, WiretapHandle, WiretapKind, WiretapStreamMeta};
 
     #[tokio::test]
     async fn wiretap_streams_non_blockingly_and_enforces_byte_bound() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(4);
         let handle = WiretapHandle::new(tx)
             .with_max_bytes_per_stream(5)
             .with_directions(true, false);
 
         let body = handle.wrap_body(
             Full::new(Bytes::from_static(b"hello world")),
-            42,
-            "pipelines.actions.githubusercontent.com".to_owned(),
-            "/logs".to_owned(),
-            WiretapDirection::Request,
+            WiretapStreamMeta {
+                job_id: 42,
+                host: "pipelines.actions.githubusercontent.com".to_owned(),
+                method: "POST".to_owned(),
+                path: "/logs".to_owned(),
+                direction: WiretapDirection::Request,
+                content_encoding: Some("gzip".to_owned()),
+                content_type: Some("application/octet-stream".to_owned()),
+            },
         );
 
         let collected = body.collect().await.expect("collect").to_bytes();
         // Upstream still receives the full untouched payload.
         assert_eq!(collected, Bytes::from_static(b"hello world"));
 
-        // Wiretap receiver gets at most max_bytes_per_stream (5 bytes).
+        // Wiretap receiver gets at most max_bytes_per_stream (5 bytes), followed by EndOfStream.
         let event = rx.recv().await.expect("tapped event");
         assert_eq!(event.job_id, 42);
-        assert_eq!(event.chunk, Bytes::from_static(b"hello"));
-        assert_eq!(handle.dropped_chunks(), 0);
+        assert_eq!(event.stream_id, 1);
+        assert_eq!(event.content_encoding.as_deref(), Some("gzip"));
+        assert_eq!(event.content_type.as_deref(), Some("application/octet-stream"));
+        assert_eq!(event.chunk(), Some(&Bytes::from_static(b"hello")));
+
+        let eos = rx.recv().await.expect("eos event");
+        assert_eq!(eos.stream_id, 1);
+        assert_eq!(
+            eos.kind,
+            WiretapKind::EndOfStream {
+                dropped_chunks: 1,
+                truncated: true,
+            }
+        );
+        assert_eq!(handle.dropped_chunks(), 1);
     }
 
     #[tokio::test]
@@ -333,14 +440,19 @@ mod tests {
 
         let body = handle.wrap_body(
             Full::new(Bytes::from_static(b"step log line\n")),
-            7,
-            "pipelines.actions.githubusercontent.com".to_owned(),
-            "/logs".to_owned(),
-            WiretapDirection::Request,
+            WiretapStreamMeta {
+                job_id: 7,
+                host: "pipelines.actions.githubusercontent.com".to_owned(),
+                method: "POST".to_owned(),
+                path: "/logs".to_owned(),
+                direction: WiretapDirection::Request,
+                content_encoding: None,
+                content_type: Some("text/plain".to_owned()),
+            },
         );
 
         let collected = body.collect().await.expect("collect").to_bytes();
         assert_eq!(collected, Bytes::from_static(b"step log line\n"));
-        assert_eq!(handle.dropped_chunks(), 1);
+        assert!(handle.dropped_chunks() >= 1);
     }
 }

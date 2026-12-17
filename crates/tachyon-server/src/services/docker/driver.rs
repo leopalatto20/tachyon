@@ -3,16 +3,19 @@ use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use bollard::container::LogOutput;
 use bollard::errors::Error as BollardError;
 use bollard::models::{ContainerCreateBody, ContainerSummary, HostConfig};
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, KillContainerOptionsBuilder, ListContainersOptionsBuilder,
+    CreateContainerOptionsBuilder, KillContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
     RemoveContainerOptionsBuilder,
 };
 use bollard::{API_DEFAULT_VERSION, Docker};
+use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use thiserror::Error;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::docker::DockerConfig;
@@ -22,6 +25,23 @@ use crate::services::docker::spec::{ContainerExit, ContainerId, ContainerSpec, C
 
 /// Short wait bound after issuing `SIGKILL` so the daemon finishes reaping the container process.
 const POST_SIGKILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time to drain remaining container `StdOut`/`StdErr` log lines after the container exits.
+const CONTAINER_LOG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Demultiplexed Docker container output stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContainerLogStream {
+    Stdout,
+    Stderr,
+}
+
+/// One demultiplexed chunk of container `StdOut` or `StdErr` bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContainerLogChunk {
+    pub stream: ContainerLogStream,
+    pub bytes: Bytes,
+}
 
 /// Errors returned by [`ContainerDriver`] operations.
 #[derive(Debug, Error)]
@@ -98,6 +118,18 @@ pub trait ContainerDriver: Send + Sync {
 
     /// List all `managed-by=tachyon` containers (`all: true`, including `created`, `exited`, and `dead`).
     fn list_managed(&self) -> impl Future<Output = Result<Vec<ManagedContainer>, DockerDriverError>> + Send;
+
+    /// Stream demultiplexed `StdOut`/`StdErr` log chunks from a running container until the container
+    /// exits, the stream terminates, or `cancel` is triggered.
+    fn stream_logs(
+        &self,
+        id: &ContainerId,
+        tx: mpsc::Sender<ContainerLogChunk>,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<(), DockerDriverError>> + Send {
+        let _ = (id, tx, cancel);
+        async { Ok(()) }
+    }
 }
 
 /// Object-safe adapter over [`ContainerDriver`] enabling runtime dependency injection in
@@ -113,6 +145,12 @@ pub trait DynContainerDriver: Send + Sync {
     ) -> BoxFuture<'a, Result<StopOutcome, DockerDriverError>>;
     fn dyn_remove<'a>(&'a self, id: &'a ContainerId) -> BoxFuture<'a, Result<(), DockerDriverError>>;
     fn dyn_list_managed(&self) -> BoxFuture<'_, Result<Vec<ManagedContainer>, DockerDriverError>>;
+    fn dyn_stream_logs<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        tx: mpsc::Sender<ContainerLogChunk>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), DockerDriverError>>;
 }
 
 impl<D: ContainerDriver + 'static> DynContainerDriver for D {
@@ -142,6 +180,15 @@ impl<D: ContainerDriver + 'static> DynContainerDriver for D {
 
     fn dyn_list_managed(&self) -> BoxFuture<'_, Result<Vec<ManagedContainer>, DockerDriverError>> {
         Box::pin(ContainerDriver::list_managed(self))
+    }
+
+    fn dyn_stream_logs<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        tx: mpsc::Sender<ContainerLogChunk>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), DockerDriverError>> {
+        Box::pin(ContainerDriver::stream_logs(self, id, tx, cancel))
     }
 }
 
@@ -183,6 +230,15 @@ impl ContainerDriver for SharedContainerDriver {
 
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, DockerDriverError> {
         self.inner.dyn_list_managed().await
+    }
+
+    async fn stream_logs(
+        &self,
+        id: &ContainerId,
+        tx: mpsc::Sender<ContainerLogChunk>,
+        cancel: CancellationToken,
+    ) -> Result<(), DockerDriverError> {
+        self.inner.dyn_stream_logs(id, tx, cancel).await
     }
 }
 
@@ -425,6 +481,68 @@ impl ContainerDriver for BollardContainerDriver {
 
         Ok(summaries.into_iter().filter_map(map_container_summary).collect())
     }
+
+    async fn stream_logs(
+        &self,
+        id: &ContainerId,
+        tx: mpsc::Sender<ContainerLogChunk>,
+        cancel: CancellationToken,
+    ) -> Result<(), DockerDriverError> {
+        let options = LogsOptionsBuilder::default()
+            .follow(true)
+            .stdout(true)
+            .stderr(true)
+            .timestamps(false)
+            .build();
+        let mut stream = self.docker.logs(id.as_str(), Some(options));
+
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                item = stream.next() => item,
+            };
+
+            let Some(item) = next_item else {
+                break;
+            };
+
+            match item {
+                Ok(output) => {
+                    let chunk = match output {
+                        LogOutput::StdOut { message } | LogOutput::Console { message } if !message.is_empty() => {
+                            Some(ContainerLogChunk {
+                                stream: ContainerLogStream::Stdout,
+                                bytes: message,
+                            })
+                        }
+                        LogOutput::StdErr { message } if !message.is_empty() => Some(ContainerLogChunk {
+                            stream: ContainerLogStream::Stderr,
+                            bytes: message,
+                        }),
+                        LogOutput::StdOut { .. }
+                        | LogOutput::StdErr { .. }
+                        | LogOutput::Console { .. }
+                        | LogOutput::StdIn { .. } => None,
+                    };
+                    if let Some(chunk) = chunk
+                        && let Err(err) = tx.try_send(chunk)
+                    {
+                        match err {
+                            mpsc::error::TrySendError::Full(_) => {
+                                tracing::debug!(container_id = %id, "dropping container log chunk due to backpressure");
+                            }
+                            mpsc::error::TrySendError::Closed(_) => break,
+                        }
+                    }
+                }
+                Err(err) if is_not_found(&err) => break,
+                Err(err) => return Err(DockerDriverError::api("logs", err)),
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Execute an ephemeral container (`create` -> `start` -> `wait`) with cooperative cancellation,
@@ -435,6 +553,17 @@ pub async fn run_ephemeral_container<D: ContainerDriver>(
     spec: &ContainerSpec,
     cancel_token: CancellationToken,
 ) -> Result<ContainerRunOutcome, DockerDriverError> {
+    run_ephemeral_container_with_logs(driver, spec, cancel_token, None).await
+}
+
+/// Execute an ephemeral container while optionally streaming demultiplexed `StdOut`/`StdErr` logs
+/// into `log_tx` concurrently with container execution.
+pub async fn run_ephemeral_container_with_logs<D: ContainerDriver>(
+    driver: &D,
+    spec: &ContainerSpec,
+    cancel_token: CancellationToken,
+    log_tx: Option<mpsc::Sender<ContainerLogChunk>>,
+) -> Result<ContainerRunOutcome, DockerDriverError> {
     let id = driver.create(spec).await?;
 
     if let Err(start_err) = driver.start(&id).await {
@@ -442,7 +571,10 @@ pub async fn run_ephemeral_container<D: ContainerDriver>(
         return Err(start_err);
     }
 
-    let outcome = wait_for_outcome(driver, &id, spec, cancel_token).await;
+    let outcome = match log_tx {
+        Some(tx) => wait_for_outcome_with_logs(driver, &id, spec, cancel_token, tx).await,
+        None => wait_for_outcome(driver, &id, spec, cancel_token).await,
+    };
 
     match outcome {
         Ok(result) => {
@@ -455,6 +587,45 @@ pub async fn run_ephemeral_container<D: ContainerDriver>(
             Err(wait_err)
         }
     }
+}
+
+async fn wait_for_outcome_with_logs<D: ContainerDriver>(
+    driver: &D,
+    id: &ContainerId,
+    spec: &ContainerSpec,
+    cancel_token: CancellationToken,
+    log_tx: mpsc::Sender<ContainerLogChunk>,
+) -> Result<ContainerRunOutcome, DockerDriverError> {
+    let log_cancel = CancellationToken::new();
+    let log_fut = driver.stream_logs(id, log_tx, log_cancel.clone());
+    tokio::pin!(log_fut);
+
+    let wait_fut = wait_for_outcome(driver, id, spec, cancel_token);
+    tokio::pin!(wait_fut);
+
+    let mut log_finished = false;
+    let outcome = loop {
+        tokio::select! {
+            res = &mut wait_fut => break res,
+            log_res = &mut log_fut, if !log_finished => {
+                log_finished = true;
+                if let Err(err) = log_res {
+                    tracing::debug!(container_id = %id, error = %err, "container log stream ended with error");
+                }
+            }
+        }
+    };
+
+    if !log_finished
+        && tokio::time::timeout(CONTAINER_LOG_DRAIN_TIMEOUT, &mut log_fut)
+            .await
+            .is_err()
+    {
+        log_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_millis(250), &mut log_fut).await;
+    }
+
+    outcome
 }
 
 /// Convenience wrapper binding [`run_ephemeral_container`] to [`JobCancellationRegistry`].
