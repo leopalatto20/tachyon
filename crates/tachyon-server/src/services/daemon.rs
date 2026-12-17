@@ -70,6 +70,9 @@ pub async fn run_supervised_daemon(
     let fencer = (*app.resolve::<BootFencer>().await).clone();
     let drivers = (*app.resolve::<JobContainerDriver>().await).clone();
     runtime.mark_embedded_daemon();
+    if let Ok(container_addr) = listeners.container.local_addr() {
+        runtime.set_container_ingress_port(container_addr.port());
+    }
 
     let tracker = TaskTracker::new();
 

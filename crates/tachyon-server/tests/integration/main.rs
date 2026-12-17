@@ -13,6 +13,7 @@ mod black_box_http;
 mod database_schema_and_models;
 mod github_credential_broker;
 mod github_webhooks;
+mod https_proxy;
 mod local_node_bootstrap;
 mod repositories_api;
 mod supervised_daemon;

@@ -28,6 +28,16 @@ pub fn configure() -> ApplicationBuilder {
             ("SEARCH_ENGINE", "database"),
             ("SESSION_DRIVER", "memory"),
             ("SMS_SENDER", "log"),
+            (
+                "TACHYON_PROXY_CA_DIR",
+                Box::leak(
+                    std::env::temp_dir()
+                        .join(format!("tachyon-testing-ca-{}", uuid::Uuid::new_v4()))
+                        .display()
+                        .to_string()
+                        .into_boxed_str(),
+                ),
+            ),
             ("WORKFLOW_STORE", "memory"),
         ])
         .refresh_database()

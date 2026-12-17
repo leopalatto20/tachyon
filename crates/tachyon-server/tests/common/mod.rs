@@ -56,6 +56,8 @@ pub struct TestAppOptions {
     pub tailscale_funnel_host: Option<String>,
     pub database_url: Option<String>,
     pub queue_connection: Option<String>,
+    pub proxy_ca_dir: Option<std::path::PathBuf>,
+    pub proxy_intercept_hosts: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -72,6 +74,8 @@ impl Default for TestAppOptions {
             tailscale_funnel_host: None,
             database_url: None,
             queue_connection: None,
+            proxy_ca_dir: None,
+            proxy_intercept_hosts: None,
         }
     }
 }
@@ -86,6 +90,8 @@ pub struct TestApp {
     pub client: reqwest::Client,
     pub cache_tokens: CacheJobTokenVerifier,
     pub webhook_secret: Option<String>,
+    pub proxy_ca_dir: std::path::PathBuf,
+    cleanup_proxy_ca_dir: bool,
     shutdown: Option<oneshot::Sender<()>>,
     server_handle: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -122,6 +128,9 @@ impl Drop for TestApp {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
+        }
+        if self.cleanup_proxy_ca_dir {
+            let _ = std::fs::remove_dir_all(&self.proxy_ca_dir);
         }
     }
 }
@@ -187,6 +196,22 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         envs.push(("QUEUE_CONNECTION", queue_connection));
     }
 
+    let (proxy_ca_dir, cleanup_proxy_ca_dir) = match options.proxy_ca_dir {
+        Some(dir) => (dir, false),
+        None => (
+            std::env::temp_dir().join(format!(
+                "tachyon-test-ca-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            )),
+            true,
+        ),
+    };
+    envs.push(("TACHYON_PROXY_CA_DIR", proxy_ca_dir.display().to_string()));
+    if let Some(intercept_hosts) = options.proxy_intercept_hosts {
+        envs.push(("TACHYON_PROXY_INTERCEPT_HOSTS", intercept_hosts));
+    }
+
     let application = app::testing::configure().with_envs(envs).create();
     application
         .boot()
@@ -220,6 +245,8 @@ pub async fn spawn_app_with(options: TestAppOptions) -> TestApp {
         client: reqwest::Client::new(),
         cache_tokens,
         webhook_secret: options.webhook_secret_plaintext,
+        proxy_ca_dir,
+        cleanup_proxy_ca_dir,
         shutdown: Some(shutdown_tx),
         server_handle: Some(server_handle),
     }

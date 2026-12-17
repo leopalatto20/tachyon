@@ -41,6 +41,7 @@ const REPO_B_ID: i64 = 990_002;
 #[derive(Clone, Debug)]
 struct RecordedCreate {
     env: Vec<String>,
+    binds: Vec<String>,
 }
 
 #[derive(Default)]
@@ -148,6 +149,7 @@ impl ContainerDriver for FakeContainerDriver {
         self.state.running.lock().unwrap().insert(id.clone(), container);
         self.state.created.lock().unwrap().push(RecordedCreate {
             env: spec.effective_env(),
+            binds: spec.effective_binds(),
         });
         Ok(id)
     }
@@ -553,6 +555,44 @@ async fn queued_webhook_leases_slot_executes_container_and_commits_terminal_stat
             .iter()
             .any(|e| e.starts_with("ACTIONS_RUNNER_INPUT_JITCONFIG=jit-acme-org-repo-a-")),
         "expected JIT config env var in container spec"
+    );
+    assert!(
+        created[0].binds.iter().any(|b| b.ends_with(":/run/tachyon/ca.crt:ro")),
+        "expected read-only CA cert bind mount at /run/tachyon/ca.crt, got {:?}",
+        created[0].binds
+    );
+    let expected_suffix = format!("@host.docker.internal:{}", harness.addrs.container.port());
+    let https_proxy = created[0]
+        .env
+        .iter()
+        .find_map(|e| e.strip_prefix("HTTPS_PROXY="))
+        .expect("expected HTTPS_PROXY env var");
+    assert!(
+        https_proxy.starts_with("http://tachyon:") && https_proxy.ends_with(&expected_suffix),
+        "unexpected HTTPS_PROXY value: {https_proxy}"
+    );
+    let token = https_proxy
+        .strip_prefix("http://tachyon:")
+        .and_then(|s| s.strip_suffix(&expected_suffix))
+        .expect("extract proxy token");
+    let verifier = app::http::surfaces::cache_job_token_verifier(&harness.app);
+    let claims = verifier.verify(token).expect("injected proxy token must verify");
+    assert_eq!(claims.job_id, job.id);
+    assert!(
+        created[0].env.contains(&format!("https_proxy={https_proxy}")),
+        "expected lowercase https_proxy env var"
+    );
+    assert!(
+        created[0]
+            .env
+            .contains(&"NO_PROXY=localhost,127.0.0.1,host.docker.internal".to_owned()),
+        "expected NO_PROXY env var"
+    );
+    assert!(
+        created[0]
+            .env
+            .contains(&"no_proxy=localhost,127.0.0.1,host.docker.internal".to_owned()),
+        "expected lowercase no_proxy env var"
     );
     assert_eq!(harness.driver.removed_ids().len(), 1);
     assert_eq!(harness.driver.remaining_running_count(), 0);

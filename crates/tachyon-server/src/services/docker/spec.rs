@@ -7,13 +7,26 @@ use crate::config::docker::{DEFAULT_CPU_SHARES, DEFAULT_PIDS_LIMIT, DEFAULT_STOP
 use crate::models::Repository;
 use crate::services::docker::cache::WarmCacheLayout;
 use crate::services::docker::fencing::{ContainerLabels, ParsedContainerLabels};
-use crate::support::NonEmptyString;
+use crate::services::proxy::PROXY_BASIC_USERNAME;
+use crate::support::{NonEmptyString, SecretString};
 
 /// Extra-host mapping allowing job containers to reach Tachyon's Container Ingress listener on the host.
 pub const HOST_GATEWAY_EXTRA_HOST: &str = "host.docker.internal:host-gateway";
 
+/// Hostname containers use to reach Tachyon's Container Ingress listener.
+pub const HOST_GATEWAY_NAME: &str = "host.docker.internal";
+
 /// Container-side mount path for the host Docker daemon socket when [`DockerCapability::HostSocket`] is active.
 pub const CONTAINER_DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
+
+/// Container-side read-only mount path for Tachyon's local proxy Root CA certificate PEM.
+///
+/// Activating this mount triggers `docker/entrypoint.sh`'s multi-runtime trust store injection
+/// (OpenSSL/`.NET`, Node, Python, curl, and git).
+pub const CONTAINER_CA_CERT_PATH: &str = "/run/tachyon/ca.crt";
+
+/// Default `NO_PROXY` / `no_proxy` bypass list injected alongside `HTTPS_PROXY`.
+pub const DEFAULT_CONTAINER_NO_PROXY: &str = "localhost,127.0.0.1,host.docker.internal";
 
 /// Minimum hard memory ceiling (256 MiB) when host RAM detection yields a very small value.
 const MIN_HARD_MEMORY_CEILING_BYTES: i64 = 256 * 1024 * 1024;
@@ -221,6 +234,56 @@ impl ResourceLimits {
     }
 }
 
+/// Scoped proxy environment and read-only Root CA bind-mount injected into a job container.
+#[derive(Clone)]
+pub struct ProxyInjection {
+    pub ca_cert_host_path: PathBuf,
+    pub https_proxy_url: SecretString,
+    pub no_proxy: String,
+}
+
+impl ProxyInjection {
+    /// Construct a scoped `HTTPS_PROXY` + `NO_PROXY` + `/run/tachyon/ca.crt:ro` injection for a job.
+    #[must_use]
+    pub fn for_container_ingress(ca_cert_host_path: PathBuf, ingress_port: u16, job_token: &SecretString) -> Self {
+        let proxy_url = format!(
+            "http://{PROXY_BASIC_USERNAME}:{}@{HOST_GATEWAY_NAME}:{ingress_port}",
+            job_token.expose_secret()
+        );
+        Self {
+            ca_cert_host_path,
+            https_proxy_url: SecretString::new(proxy_url),
+            no_proxy: DEFAULT_CONTAINER_NO_PROXY.to_owned(),
+        }
+    }
+
+    /// Read-only bind specification (`<host_ca_path>:/run/tachyon/ca.crt:ro`).
+    #[must_use]
+    pub fn ca_bind_spec(&self) -> String {
+        format!("{}:{CONTAINER_CA_CERT_PATH}:ro", self.ca_cert_host_path.display())
+    }
+}
+
+impl fmt::Debug for ProxyInjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyInjection")
+            .field("ca_cert_host_path", &self.ca_cert_host_path)
+            .field("https_proxy_url", &"[REDACTED]")
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
+}
+
+impl PartialEq for ProxyInjection {
+    fn eq(&self, other: &Self) -> bool {
+        self.ca_cert_host_path == other.ca_cert_host_path
+            && self.https_proxy_url.expose_secret() == other.https_proxy_url.expose_secret()
+            && self.no_proxy == other.no_proxy
+    }
+}
+
+impl Eq for ProxyInjection {}
+
 /// Typed specification for an ephemeral Tachyon CI job container.
 ///
 /// Keeps `T-08` (slot leasing / JIT runner config) and `T-09` (proxy & cache ingress env vars)
@@ -235,6 +298,7 @@ pub struct ContainerSpec {
     pub env: BTreeMap<String, String>,
     pub labels: ContainerLabels,
     pub warm_caches: Option<WarmCacheLayout>,
+    pub proxy: Option<ProxyInjection>,
     pub extra_binds: Vec<String>,
     pub resources: ResourceLimits,
     pub docker_capability: DockerCapability,
@@ -254,6 +318,7 @@ impl ContainerSpec {
             env: BTreeMap::new(),
             labels,
             warm_caches: None,
+            proxy: None,
             extra_binds: Vec::new(),
             resources: ResourceLimits::default(),
             docker_capability: DockerCapability::Disabled,
@@ -320,6 +385,12 @@ impl ContainerSpec {
     }
 
     #[must_use]
+    pub fn with_proxy(mut self, proxy: ProxyInjection) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    #[must_use]
     pub fn with_extra_bind(mut self, bind: impl Into<String>) -> Self {
         self.extra_binds.push(bind.into());
         self
@@ -365,6 +436,14 @@ impl ContainerSpec {
             merged.insert(key.to_owned(), value);
         }
 
+        if let Some(proxy) = &self.proxy {
+            let proxy_url = proxy.https_proxy_url.expose_secret().to_owned();
+            merged.insert("HTTPS_PROXY".to_owned(), proxy_url.clone());
+            merged.insert("https_proxy".to_owned(), proxy_url);
+            merged.insert("NO_PROXY".to_owned(), proxy.no_proxy.clone());
+            merged.insert("no_proxy".to_owned(), proxy.no_proxy.clone());
+        }
+
         for (key, value) in &self.env {
             merged.insert(key.clone(), value.clone());
         }
@@ -372,7 +451,7 @@ impl ContainerSpec {
         merged.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
     }
 
-    /// Combine warm cache bind-mounts, optional Docker socket mount, and extra caller binds.
+    /// Combine warm cache bind-mounts, optional Docker socket mount, proxy CA mount, and extra caller binds.
     #[must_use]
     pub fn effective_binds(&self) -> Vec<String> {
         let mut binds = self
@@ -383,6 +462,10 @@ impl ContainerSpec {
 
         if let Some(socket_bind) = self.docker_capability.bind_spec() {
             binds.push(socket_bind);
+        }
+
+        if let Some(proxy) = &self.proxy {
+            binds.push(proxy.ca_bind_spec());
         }
 
         binds.extend(self.extra_binds.iter().cloned());
@@ -489,5 +572,34 @@ mod tests {
         );
         assert!(spec.effective_env().iter().all(|e| !e.starts_with("DOCKER_HOST=")));
         assert!(spec.effective_env().iter().all(|e| !e.starts_with("BUILDKIT_HOST=")));
+    }
+
+    #[test]
+    fn container_spec_proxy_injection_mounts_ca_readonly_and_sets_scoped_proxy_env() {
+        let labels = ContainerLabels::new(
+            RunnerSlotId::new(1),
+            WorkflowJobId::new(99),
+            FencingToken::new("boot-1", 1),
+        );
+        let token = SecretString::new("job99.signature");
+        let proxy = ProxyInjection::for_container_ingress(PathBuf::from("/var/lib/tachyon/ca.crt"), 8002, &token);
+
+        // Debug must redact the proxy token.
+        let debug_str = format!("{proxy:?}");
+        assert!(!debug_str.contains("job99.signature"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let spec =
+            ContainerSpec::new(NonEmptyString::parse("tachyon-runner:local").expect("image"), labels).with_proxy(proxy);
+
+        let binds = spec.effective_binds();
+        assert!(binds.contains(&"/var/lib/tachyon/ca.crt:/run/tachyon/ca.crt:ro".to_owned()));
+
+        let env = spec.effective_env();
+        let expected_proxy = "http://tachyon:job99.signature@host.docker.internal:8002";
+        assert!(env.contains(&format!("HTTPS_PROXY={expected_proxy}")));
+        assert!(env.contains(&format!("https_proxy={expected_proxy}")));
+        assert!(env.contains(&format!("NO_PROXY={DEFAULT_CONTAINER_NO_PROXY}")));
+        assert!(env.contains(&format!("no_proxy={DEFAULT_CONTAINER_NO_PROXY}")));
     }
 }

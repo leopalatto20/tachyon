@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::actions::github_webhooks::ingest_github_webhook;
+use crate::config::proxy::ProxyConfig;
 use crate::config::surfaces::SurfacesConfig;
 use crate::http::api::ApiError;
 use crate::http::middleware::{
@@ -22,6 +23,7 @@ use crate::http::middleware::{
     github_hmac_middleware,
 };
 use crate::services::github::{GitHubCredentialBroker, LiveWebhookSecret};
+use crate::services::proxy::{ContainerProxyState, ProxyCaService, ProxyHookChain, serve_container_surface};
 use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster};
 use crate::support::trim_non_empty;
 
@@ -33,11 +35,12 @@ pub const GITHUB_DELIVERY_HEADER: &str = "x-github-delivery";
 /// Standard Docker bridge gateway address preferred for Container Ingress when `TACHYON_CACHE_BIND` is unset.
 pub const DOCKER_BRIDGE_IP: Ipv4Addr = Ipv4Addr::new(172, 17, 0, 1);
 
-/// Non-overlapping Axum routers for Tachyon's three trust-zone HTTP surfaces.
+/// Non-overlapping Axum routers and proxy state for Tachyon's three trust-zone HTTP surfaces.
 pub struct SurfaceRouters {
     pub control_plane: Router,
     pub webhook: Router,
     pub container: Router,
+    pub container_proxy: ContainerProxyState,
 }
 
 /// Bound TCP listeners for the three trust-zone HTTP surfaces.
@@ -85,9 +88,15 @@ impl BoundListeners {
 /// Prefers explicit `TACHYON_CACHE_TOKEN_SECRET`, falling back to `APP_KEY`. Fails closed if neither is set.
 #[must_use]
 pub fn cache_job_token_verifier(app: &Application) -> CacheJobTokenVerifier {
-    let surfaces = app.config().section::<SurfacesConfig>();
+    cache_job_token_verifier_from_config(app.config())
+}
+
+/// Build the `CacheJobTokenVerifier` directly from `laravel::config::Config`.
+#[must_use]
+pub fn cache_job_token_verifier_from_config(config: &laravel::config::Config) -> CacheJobTokenVerifier {
+    let surfaces = config.section::<SurfacesConfig>();
     let material = trim_non_empty(surfaces.cache_token_secret.as_deref())
-        .or_else(|| trim_non_empty(app.config().app.key.as_deref()))
+        .or_else(|| trim_non_empty(config.app.key.as_deref()))
         .map(str::as_bytes);
 
     CacheJobTokenVerifier::from_secret_material(material)
@@ -97,6 +106,7 @@ pub fn cache_job_token_verifier(app: &Application) -> CacheJobTokenVerifier {
 #[must_use]
 pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
     let surfaces = app.config().section::<SurfacesConfig>();
+    let proxy_config = app.config().section::<ProxyConfig>();
 
     let mut hmac_state = GitHubHmacState::new(
         app.encrypter().ok().cloned(),
@@ -114,13 +124,19 @@ pub async fn build_surface_routers(app: &Application) -> SurfaceRouters {
         events: (*app.resolve::<JobEventBroadcaster>().await).clone(),
     };
     let webhook = build_webhook_router(webhook_state, hmac_state, surfaces.webhook_max_body_bytes);
-    let container = build_container_router(cache_job_token_verifier(app));
+    let verifier = cache_job_token_verifier(app);
+    let container = build_container_router(verifier.clone());
+    let proxy_ca = (*app.resolve::<ProxyCaService>().await).clone();
+    let proxy_hooks = (*app.resolve::<ProxyHookChain>().await).clone();
+    let container_proxy =
+        ContainerProxyState::new(verifier, proxy_ca, proxy_config.intercept_host_allowlist()).with_hooks(proxy_hooks);
     let control_plane = app.clone().into_router();
 
     SurfaceRouters {
         control_plane,
         webhook,
         container,
+        container_proxy,
     }
 }
 
@@ -262,7 +278,13 @@ pub async fn serve_surfaces_with_grace(
             shutdown_tx.clone(),
             shutdown_rx.clone(),
         );
-        let container = serve_one(listeners.container, routers.container, shutdown_tx, shutdown_rx);
+        let container = serve_container_surface(
+            listeners.container,
+            routers.container,
+            routers.container_proxy,
+            shutdown_tx,
+            shutdown_rx,
+        );
 
         let (r_control, r_webhook, r_container) = tokio::join!(control_plane, webhook, container);
         r_control.and(r_webhook).and(r_container)

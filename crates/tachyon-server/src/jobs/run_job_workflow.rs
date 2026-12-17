@@ -11,20 +11,25 @@ use tokio_util::sync::CancellationToken;
 use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use crate::config::docker::DockerConfig;
 use crate::config::runner::RunnerConfig;
+use crate::config::surfaces::SurfacesConfig;
+use crate::http::surfaces::cache_job_token_verifier_from_config;
 use crate::models::{
     GithubInstallation, Repository, RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus, WorkflowJob,
     WorkflowJobConclusion, WorkflowJobStatus,
 };
 use crate::services::docker::{
     BootFencer, ContainerLabels, ContainerRunOutcome, ContainerSpec, DockerCapability, FencingToken,
-    JobContainerDriver, ResourceLimits, TargetPlatform, WarmCacheLayout, run_ephemeral_container,
+    JobContainerDriver, ProxyInjection, ResourceLimits, TargetPlatform, WarmCacheLayout, run_ephemeral_container,
 };
 use crate::services::github::{GenerateJitConfigRequest, GitHubCredentialBroker, GitHubError};
 use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification};
 use crate::support::{
-    GitHubInstallationId, NonEmptyString, RunnerSlotId, WorkflowJobId, write_transaction,
+    GitHubInstallationId, NonEmptyString, RunnerSlotId, SecretString, WorkflowJobId, write_transaction,
     write_transaction_with_attempts,
 };
+
+/// Extra validity buffer added to per-job proxy/cache tokens beyond the hard job deadline (5 minutes).
+const PROXY_TOKEN_TTL_GRACE: Duration = Duration::from_secs(300);
 
 /// Default GitHub runner group ID used when minting repo-level JIT runner configs.
 const DEFAULT_RUNNER_GROUP_ID: i64 = 1;
@@ -529,7 +534,13 @@ async fn execute_leased_job(
         };
     }
 
-    let spec = match build_container_spec(leased, &jit_config.encoded_jit_config, remaining, docker_config) {
+    let spec = match build_container_spec(
+        leased,
+        &jit_config.encoded_jit_config,
+        remaining,
+        docker_config,
+        runtime,
+    ) {
         Ok(spec) => spec,
         Err(message) => {
             return ExecutionOutcome {
@@ -751,9 +762,10 @@ fn spawn_cancellation_bridge(
 
 fn build_container_spec(
     leased: &LeasedSlot,
-    encoded_jit_config: &crate::support::SecretString,
+    encoded_jit_config: &SecretString,
     remaining_timeout: Duration,
     docker_config: &DockerConfig,
+    runtime: &DaemonRuntime,
 ) -> Result<ContainerSpec, String> {
     let image = NonEmptyString::parse(&docker_config.normalized_runner_image())
         .ok_or_else(|| "runner image configuration is empty".to_owned())?;
@@ -781,6 +793,10 @@ fn build_container_spec(
         .with_env("TACHYON_JOB_ID", leased.job.id.to_string())
         .with_env("TACHYON_SLOT_ID", leased.slot.id.to_string());
 
+    if let Some(proxy_injection) = build_proxy_injection(leased.job.id, remaining_timeout, runtime) {
+        spec = spec.with_proxy(proxy_injection);
+    }
+
     if let Some(extra_env) = leased.repository.extra_env_enc.as_ref() {
         for (key, value) in &**extra_env {
             spec = spec.with_env(key.clone(), value.clone());
@@ -788,6 +804,37 @@ fn build_container_spec(
     }
 
     Ok(spec)
+}
+
+fn build_proxy_injection(
+    workflow_job_id: i64,
+    remaining_timeout: Duration,
+    runtime: &DaemonRuntime,
+) -> Option<ProxyInjection> {
+    let ca = runtime.proxy_ca().current()?;
+    let app_config = laravel::config();
+    let surfaces = app_config.section::<SurfacesConfig>();
+    let verifier = cache_job_token_verifier_from_config(&app_config);
+    let ttl = remaining_timeout.saturating_add(PROXY_TOKEN_TTL_GRACE);
+
+    let raw_token = match verifier.issue(workflow_job_id, ttl) {
+        Ok(token) => SecretString::new(token),
+        Err(err) => {
+            tracing::warn!(
+                workflow_job_id,
+                error = ?err,
+                "failed to mint per-job proxy token; omitting proxy injection"
+            );
+            return None;
+        }
+    };
+
+    let ingress_port = runtime.container_ingress_port().unwrap_or(surfaces.cache_port);
+    Some(ProxyInjection::for_container_ingress(
+        ca.ca_cert_path().to_path_buf(),
+        ingress_port,
+        &raw_token,
+    ))
 }
 
 fn build_jit_labels(leased: &LeasedSlot) -> Vec<String> {
