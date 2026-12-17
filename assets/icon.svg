@@ -1,4 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">T</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect width="128" height="128" rx="24" fill="#050505"/>
+  <!-- Top-left white speed blade -->
+  <path d="M32 35 H65 L75 44.5 L55 54 H27 Z" fill="#FFFFFF"/>
+  <!-- Top-right white chevron blade -->
+  <path d="M71 35 H92 L101 44.5 L92 54 H77 L80 44.5 Z" fill="#FFFFFF"/>
+  <!-- Slanted emerald-mint stem blade -->
+  <path d="M55 59 L76 48.5 L63 94 H44 Z" fill="#10B981"/>
 </svg>
