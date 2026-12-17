@@ -1,34 +1,46 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# `tachyon-server`
 
-## About Laravel
+The core server and supervised daemon for **Tachyon**—a self-hosted, ephemeral GitHub Actions runner orchestrator built on [Laravel for Rust](https://laravel.com/rust) (`laravel-rust`).
 
-Laravel for Rust is a full-stack web framework built for ambitious applications. We believe building software should be a productive, rewarding experience from day one. Laravel gives you everything you need out of the box by handling the foundational pieces of modern web development, such as:
+See the [root README](../../README.md) for the full project overview, architecture diagram, and quick start.
 
-- [Simple, fast routing engine](https://laravel.com/rust/docs/routing).
-- Modern frontends in React or Vue with [Inertia](https://laravel.com/rust/docs/inertia).
-- Expressive [request validation](https://laravel.com/rust/docs/validation).
-- Multiple back-ends for [session](https://laravel.com/rust/docs/session) and [cache](https://laravel.com/rust/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/rust/docs/models).
-- Database agnostic [schema migrations](https://laravel.com/rust/docs/migrations).
-- [Robust background job processing](https://laravel.com/rust/docs/queues).
-- [Concurrent task management](https://laravel.com/rust/docs/tasks).
-- [Durable, fault-tolerant workflows](https://laravel.com/rust/docs/workflows).
-- [Real-time event broadcasting](https://laravel.com/rust/docs/broadcasting).
+## What `tachyon-server` Owns
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+- **Three Isolated HTTP Trust-Zone Surfaces (`src/http/surfaces.rs`):**
+  - **Control Plane** (`127.0.0.1:8000`, loopback-only) — Admin REST API (`/api/v1/*`) and Inertia web UI guarded by fail-closed Tailscale Serve IAP (`Tailscale-User-Login`).
+  - **Webhook Ingress** (`127.0.0.1:8001`) — `POST /webhooks/github` fast-ACK endpoint guarded by constant-time HMAC-SHA256 signature verification and strict body size limits.
+  - **Container Ingress** (`172.17.0.1:8002`, fallback `127.0.0.1`) — Ephemeral job-container endpoints (`/v1/cache/health`) guarded by per-job signed cache tokens.
+- **Supervised All-in-One Daemon (`src/services/daemon.rs`):**
+  - Runs all three HTTP surfaces, the embedded database-backed queue worker pool, the minute-aligned scheduler, and `OrphanReaper` under a shared `CancellationToken` and `TaskTracker`.
+  - Performs level-triggered boot crash reconciliation (`BootFencer`) and graceful `SIGTERM`/`SIGINT` draining.
+- **GitHub App Broker (`src/services/github/`):**
+  - Atomic pairing via GitHub App Manifest flow or manual setup, AAD-bound encrypted secret storage, live webhook-secret hot-reload, and single-use JIT runner token minting.
+- **Ephemeral Docker Driver & Warm Caches (`src/services/docker/`):**
+  - Bollard-powered container lifecycle with resource limits, arch-scoped host warm NVMe cache bind mounts, and periodic orphan cleanup.
 
-## Learning Laravel
+## Running Locally
 
-Laravel for Rust has extensive and thorough [documentation](https://laravel.com/rust/docs), making it a breeze to get started with the framework. If you're new to Laravel for Rust, start with the [installation guide](https://laravel.com/rust/docs/installation).
+```bash
+# 1. Configure environment
+cp .env.example .env
 
-## Code of Conduct
+# 2. Apply SQLite (default) or Postgres migrations
+cargo run -p tachyon-server -- migrate
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+# 3. Start the supervised daemon
+cargo run -p tachyon-server -- serve
+```
 
-## Security Vulnerabilities
+## Testing & Verification
 
-Please review [our security policy](https://github.com/laravel/rust/security/policy) on how to report security vulnerabilities.
+From the repository root:
+
+```bash
+./scripts/verify.sh
+```
+
+Tests run hermetically against ephemeral loopback ports (`127.0.0.1:0`) and SQLite with zero external services required.
 
 ## License
 
-Laravel for Rust is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+Licensed under the [MIT License](LICENSE.md).
