@@ -117,3 +117,22 @@ async fn bootstrap_scales_slots_up_and_down_while_preserving_busy_slots(_app: Ap
 
     Ok(())
 }
+
+#[tokio::test]
+async fn server_boot_creates_missing_sqlite_parent_directory_for_rwc_url() {
+    let base = std::env::temp_dir().join(format!("tachyon-boot-sqlite-dir-{}", uuid::Uuid::new_v4().simple()));
+    let db_path = base.join("missing").join("nested").join("tachyon.sqlite");
+    let db_url = format!("sqlite://{}?mode=rwc&journal_mode=wal", db_path.display());
+
+    let app = app::configure()
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", db_url)
+        .create();
+
+    app.boot()
+        .await
+        .expect("boot should auto-create missing SQLite parent directory");
+    assert!(db_path.is_file(), "SQLite database file should be created on boot");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

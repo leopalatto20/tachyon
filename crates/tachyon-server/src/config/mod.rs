@@ -1,5 +1,5 @@
 mod cors;
-mod database;
+pub mod database;
 pub mod docker;
 pub mod github;
 pub mod runner;
