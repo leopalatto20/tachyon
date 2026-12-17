@@ -2,6 +2,7 @@ use laravel::model::{BelongsTo, Faker, IntoCreate, create, factory, model};
 use laravel::prelude::Enum;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use tachyon_shared::{JobEventKind, JobEventLevel as SharedJobEventLevel};
 
 use crate::models::WorkflowJob;
 
@@ -28,6 +29,35 @@ pub enum JobEventLevel {
     Info,
     Warn,
     Error,
+}
+
+impl From<JobEventType> for JobEventKind {
+    fn from(value: JobEventType) -> Self {
+        match value {
+            JobEventType::JobQueued => Self::JobQueued,
+            JobEventType::JobStarted => Self::JobStarted,
+            JobEventType::JobCompleted => Self::JobCompleted,
+            JobEventType::StatusChanged => Self::StatusChanged,
+            JobEventType::SlotAssigned => Self::SlotAssigned,
+            JobEventType::LogChunk => Self::LogChunk,
+            JobEventType::StepStarted => Self::StepStarted,
+            JobEventType::StepCompleted => Self::StepCompleted,
+            JobEventType::StepFailed => Self::StepFailed,
+            JobEventType::Error => Self::Error,
+            JobEventType::Metric => Self::Metric,
+        }
+    }
+}
+
+impl From<JobEventLevel> for SharedJobEventLevel {
+    fn from(value: JobEventLevel) -> Self {
+        match value {
+            JobEventLevel::Debug => Self::Debug,
+            JobEventLevel::Info => Self::Info,
+            JobEventLevel::Warn => Self::Warn,
+            JobEventLevel::Error => Self::Error,
+        }
+    }
 }
 
 #[model]
