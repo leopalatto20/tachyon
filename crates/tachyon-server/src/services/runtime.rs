@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use laravel::time::Timestamp;
 use serde::Serialize;
@@ -7,6 +7,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use crate::models::{JobEventLevel, JobEventType};
+use crate::services::proxy::ProxyCaService;
 
 /// Capacity of the in-process SSE event fan-out broadcast channel.
 const JOB_EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -109,14 +110,26 @@ impl SlotReleaseNotifier {
 /// Shared process-level supervision state coordinating admission draining, embedded daemon mode,
 /// and cooperative cancellation of in-flight jobs across `serve`, HTTP surfaces, queue workers,
 /// scheduler, and `OrphanReaper`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DaemonRuntime {
     embedded_daemon: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    container_ingress_port: Arc<AtomicU16>,
     drain_token: CancellationToken,
     job_shutdown_token: CancellationToken,
     events: JobEventBroadcaster,
     slot_notifier: SlotReleaseNotifier,
+    proxy_ca: ProxyCaService,
+}
+
+impl std::fmt::Debug for DaemonRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonRuntime")
+            .field("embedded_daemon", &self.is_embedded_daemon())
+            .field("draining", &self.is_draining())
+            .field("container_ingress_port", &self.container_ingress_port())
+            .finish()
+    }
 }
 
 impl Default for DaemonRuntime {
@@ -136,11 +149,36 @@ impl DaemonRuntime {
         Self {
             embedded_daemon: Arc::new(AtomicBool::new(false)),
             draining: Arc::new(AtomicBool::new(false)),
+            container_ingress_port: Arc::new(AtomicU16::new(0)),
             drain_token: CancellationToken::new(),
             job_shutdown_token: CancellationToken::new(),
             events,
             slot_notifier,
+            proxy_ca: ProxyCaService::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_proxy_ca(mut self, proxy_ca: ProxyCaService) -> Self {
+        self.proxy_ca = proxy_ca;
+        self
+    }
+
+    #[must_use]
+    pub fn proxy_ca(&self) -> &ProxyCaService {
+        &self.proxy_ca
+    }
+
+    /// Record the actual bound Container Ingress port (including ephemeral or `--cache-port` overrides).
+    pub fn set_container_ingress_port(&self, port: u16) {
+        self.container_ingress_port.store(port, Ordering::Release);
+    }
+
+    /// Return the bound Container Ingress port if recorded by the daemon.
+    #[must_use]
+    pub fn container_ingress_port(&self) -> Option<u16> {
+        let port = self.container_ingress_port.load(Ordering::Acquire);
+        (port != 0).then_some(port)
     }
 
     #[must_use]

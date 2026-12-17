@@ -24,13 +24,15 @@ pub fn configure() -> ApplicationBuilder {
         .with_services(|app| {
             let events = JobEventBroadcaster::new();
             let slot_notifier = SlotReleaseNotifier::new();
-            let runtime = DaemonRuntime::with_channels(events.clone(), slot_notifier.clone());
+            let proxy_ca = ProxyCaService::new();
+            let runtime =
+                DaemonRuntime::with_channels(events.clone(), slot_notifier.clone()).with_proxy_ca(proxy_ca.clone());
             app.instance(LiveWebhookSecret::new());
             app.instance(JobCancellationRegistry::new());
             app.instance(BootFencer::new());
             app.instance(events);
             app.instance(slot_notifier);
-            app.instance(ProxyCaService::new());
+            app.instance(proxy_ca);
             app.instance(ProxyHookChain::new());
             app.instance(runtime);
             app.instance(JobContainerDriver::new());

@@ -19,6 +19,7 @@ pub use reaper::{
     run_boot_reconciliation, spawn_periodic_reaper, stop_reaper_task,
 };
 pub use spec::{
-    CONTAINER_DOCKER_SOCKET_PATH, ContainerExit, ContainerId, ContainerSpec, ContainerState, DockerCapability,
-    HOST_GATEWAY_EXTRA_HOST, ManagedContainer, ResourceLimits,
+    CONTAINER_CA_CERT_PATH, CONTAINER_DOCKER_SOCKET_PATH, ContainerExit, ContainerId, ContainerSpec, ContainerState,
+    DEFAULT_CONTAINER_NO_PROXY, DockerCapability, HOST_GATEWAY_EXTRA_HOST, HOST_GATEWAY_NAME, ManagedContainer,
+    ProxyInjection, ResourceLimits,
 };
