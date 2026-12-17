@@ -15,6 +15,9 @@ pub const AAD_GITHUB_PRIVATE_KEY_PEM: &str = "tachyon.github_app.private_key_pem
 /// Envelope AAD binding for the paired GitHub App's webhook secret.
 pub const AAD_GITHUB_WEBHOOK_SECRET: &str = "tachyon.github_app.webhook_secret.v1";
 
+/// Envelope AAD binding for Tachyon's local HTTPS proxy Root CA private key PEM.
+pub const AAD_PROXY_CA_PRIVATE_KEY_PEM: &str = "tachyon.proxy_ca.private_key_pem.v1";
+
 const ENVELOPE_VERSION: u8 = 1;
 const ENVELOPE_ALG: &str = "aes-256-gcm";
 const DEK_LEN: usize = 32;

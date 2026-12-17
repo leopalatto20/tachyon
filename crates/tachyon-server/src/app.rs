@@ -4,13 +4,15 @@ use laravel::{Application, inertia, model};
 
 use crate::actions;
 use crate::config::github::GitHubConfig;
+use crate::config::proxy::ProxyConfig;
 use crate::console::Serve;
 use crate::http::middleware::{HandleInertiaRequests, tailscale_auth};
 use crate::models::User;
 use crate::routes;
 use crate::services::github::{GitHubClient, GitHubCredentialBroker, LiveWebhookSecret};
 use crate::services::{
-    BootFencer, DaemonRuntime, JobCancellationRegistry, JobContainerDriver, JobEventBroadcaster, SlotReleaseNotifier,
+    BootFencer, DaemonRuntime, JobCancellationRegistry, JobContainerDriver, JobEventBroadcaster, ProxyCaService,
+    SlotReleaseNotifier,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -28,6 +30,7 @@ pub fn configure() -> ApplicationBuilder {
             app.instance(BootFencer::new());
             app.instance(events);
             app.instance(slot_notifier);
+            app.instance(ProxyCaService::new());
             app.instance(runtime);
             app.instance(JobContainerDriver::new());
             app.singleton(async |app| {
@@ -75,6 +78,21 @@ pub fn configure() -> ApplicationBuilder {
         })
         .booted(|app| async move {
             crate::config::database::ensure_sqlite_parent_directories(&app.config().database)?;
+            if let Ok(encrypter) = Encrypter::from_config(&app.config().app) {
+                let proxy_config = app.config().section::<ProxyConfig>();
+                let ca_dir = proxy_config.ca_dir_path(&app.config().app.base_path);
+                let proxy_ca = app.resolve::<ProxyCaService>().await?;
+                proxy_ca
+                    .initialize(
+                        &ca_dir,
+                        &encrypter,
+                        proxy_config.effective_leaf_cache_capacity(),
+                        proxy_config.leaf_ttl(),
+                    )
+                    .map_err(|err| laravel::Error::msg(format!("failed to initialize local proxy Root CA: {err}")))?;
+            } else {
+                tracing::warn!("APP_KEY is not configured; local proxy Root CA will remain uninitialized");
+            }
             actions::bootstrap_local_node_if_ready().await?;
             let live_secret = app.resolve::<LiveWebhookSecret>().await?;
             actions::reload_live_webhook_secret_if_ready(&live_secret).await
