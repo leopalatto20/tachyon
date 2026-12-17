@@ -6,9 +6,10 @@ use http::{HeaderMap, StatusCode};
 use laravel::config::Section;
 use laravel::http::{Next, middleware};
 use laravel::prelude::*;
-use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
+use tachyon_shared::ApiErrorCode;
 
 use crate::config::surfaces::SurfacesConfig;
+use crate::http::api::ApiError;
 
 /// Trusted IAP identity header injected by Tailscale Serve.
 pub const TAILSCALE_USER_LOGIN_HEADER: &str = "tailscale-user-login";
@@ -50,30 +51,31 @@ pub enum TailscaleAuthError {
     Forbidden,
 }
 
-impl TailscaleAuthError {
-    #[must_use]
-    pub fn status_and_payload(self) -> (StatusCode, ApiErrorResponse) {
-        match self {
+impl IntoResponse for TailscaleAuthError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
             Self::MissingHeader => (
                 StatusCode::UNAUTHORIZED,
-                ApiErrorResponse::new(ApiErrorCode::Unauthenticated, "missing Tailscale-User-Login header"),
+                ApiErrorCode::Unauthenticated,
+                "missing Tailscale-User-Login header",
             ),
             Self::DuplicateHeader => (
                 StatusCode::UNAUTHORIZED,
-                ApiErrorResponse::new(
-                    ApiErrorCode::Unauthenticated,
-                    "multiple Tailscale-User-Login headers are not allowed",
-                ),
+                ApiErrorCode::Unauthenticated,
+                "multiple Tailscale-User-Login headers are not allowed",
             ),
             Self::InvalidHeader => (
                 StatusCode::UNAUTHORIZED,
-                ApiErrorResponse::new(ApiErrorCode::Unauthenticated, "invalid Tailscale-User-Login header"),
+                ApiErrorCode::Unauthenticated,
+                "invalid Tailscale-User-Login header",
             ),
             Self::Forbidden => (
                 StatusCode::FORBIDDEN,
-                ApiErrorResponse::new(ApiErrorCode::Forbidden, "Tailscale identity is not authorized"),
+                ApiErrorCode::Forbidden,
+                "Tailscale identity is not authorized",
             ),
-        }
+        };
+        ApiError::new(status, code, message).into_response()
     }
 }
 
@@ -169,10 +171,7 @@ pub async fn tailscale_auth(surfaces: Section<SurfacesConfig>, mut request: Requ
             request.extensions_mut().insert(identity);
             next.run(request).await
         }
-        Err(error) => {
-            let (status, payload) = error.status_and_payload();
-            (status, Json(payload)).into_response()
-        }
+        Err(error) => error.into_response(),
     }
 }
 

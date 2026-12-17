@@ -14,6 +14,7 @@ use app::services::github::{
     ConditionalResponse, GenerateJitConfigRequest, GitHubClient, GitHubCredentialBroker, GitHubError,
     LiveWebhookSecret, TokenScope,
 };
+use app::support::{GitHubInstallationId, GitHubRepoId};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -623,12 +624,17 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     .expect("import credentials");
 
     // 1. Singleflight coalescing + least-privilege attenuation.
-    let scope = TokenScope::for_repository_permissions(Some(501), [("administration", "write")]);
+    let inst_1001 = GitHubInstallationId::new(1001);
+    let inst_2002 = GitHubInstallationId::new(2002);
+    let repo_501 = GitHubRepoId::new(501);
+    let scope = TokenScope::for_repository_permissions(Some(repo_501), [("administration", "write")]);
     let mut handles = Vec::new();
     for _ in 0..8 {
         let b = broker.clone();
         let s = scope.clone();
-        handles.push(laravel::task::spawn(async move { b.installation_token(1001, s).await }));
+        handles.push(laravel::task::spawn(
+            async move { b.installation_token(inst_1001, s).await },
+        ));
     }
     let mut tokens = Vec::new();
     for h in handles {
@@ -651,7 +657,7 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
 
     // Cache hit before refresh-ahead window does not call GitHub again.
     let cached = broker
-        .installation_token(1001, scope.clone())
+        .installation_token(inst_1001, scope.clone())
         .await
         .expect("cached token");
     assert_eq!(cached.expose_secret(), "ghs_inst_1001_seq_1");
@@ -661,7 +667,7 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     app.travel(56.minutes());
     *mock_state.token_expiry_iso.lock().await = laravel::now().plus(60.minutes()).timestamp().to_string();
     let refreshed = broker
-        .installation_token(1001, scope.clone())
+        .installation_token(inst_1001, scope.clone())
         .await
         .expect("refreshed token");
     assert_eq!(refreshed.expose_secret(), "ghs_inst_1001_seq_2");
@@ -687,7 +693,7 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
 
     // 4. Link-paginated repository listing + conditional ETag.
     let repos = broker
-        .list_installation_repositories(1001, None)
+        .list_installation_repositories(inst_1001, None)
         .await
         .expect("list repos");
     let (repo_list, repo_etag) = match repos {
@@ -700,7 +706,7 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     assert_eq!(repo_etag, None);
 
     let repos_not_mod = broker
-        .list_installation_repositories(1001, Some("\"repos-v1\""))
+        .list_installation_repositories(inst_1001, Some("\"repos-v1\""))
         .await
         .expect("conditional repos");
     assert_eq!(repos_not_mod, ConditionalResponse::NotModified);
@@ -708,8 +714,8 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     // 5. Repo-level JIT ephemeral runner config (`generate-jitconfig`).
     let jit = broker
         .generate_repo_jit_config(
-            1001,
-            Some(501),
+            inst_1001,
+            Some(repo_501),
             "acme-org",
             "tachyon",
             &GenerateJitConfigRequest {
@@ -740,17 +746,17 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
 
     // 6. Cancel workflow run (retries 429 Retry-After) + rerun (--failed-only and full).
     broker
-        .cancel_workflow_run(1001, Some(501), "acme-org", "tachyon", 9001)
+        .cancel_workflow_run(inst_1001, Some(repo_501), "acme-org", "tachyon", 9001)
         .await
         .expect("cancel with retry-after backoff");
     assert_eq!(mock_state.cancel_calls.load(Ordering::SeqCst), 2);
 
     broker
-        .rerun_workflow(1001, Some(501), "acme-org", "tachyon", 9001, false)
+        .rerun_workflow(inst_1001, Some(repo_501), "acme-org", "tachyon", 9001, false)
         .await
         .expect("rerun all");
     broker
-        .rerun_workflow(1001, Some(501), "acme-org", "tachyon", 9001, true)
+        .rerun_workflow(inst_1001, Some(repo_501), "acme-org", "tachyon", 9001, true)
         .await
         .expect("rerun failed only");
     assert_eq!(mock_state.rerun_calls.load(Ordering::SeqCst), 1);
@@ -768,15 +774,15 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     app.travel(60.minutes());
     *mock_state.next_token_status.lock().await = Some(StatusCode::FORBIDDEN);
     let suspended_err = broker
-        .installation_token(1001, scope)
+        .installation_token(inst_1001, scope)
         .await
         .expect_err("403 must fail as suspended");
     assert!(matches!(
         suspended_err,
         GitHubError::InstallationSuspended {
-            installation_id: 1001,
+            installation_id,
             status: 403
-        }
+        } if installation_id == inst_1001
     ));
 
     let reloaded = GithubInstallation::find_or_fail(inst_row.id).await?;
@@ -791,15 +797,15 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     .await?;
     *mock_state.next_token_status.lock().await = Some(StatusCode::NOT_FOUND);
     let err_404 = broker
-        .installation_token(2002, TokenScope::default())
+        .installation_token(inst_2002, TokenScope::default())
         .await
         .expect_err("404 must fail as suspended");
     assert!(matches!(
         err_404,
         GitHubError::InstallationSuspended {
-            installation_id: 2002,
+            installation_id,
             status: 404
-        }
+        } if installation_id == inst_2002
     ));
     let reloaded_404 = GithubInstallation::find_or_fail(inst_row_404.id).await?;
     assert!(
@@ -811,7 +817,7 @@ async fn broker_singleflight_attenuation_refresh_ahead_suspension_and_rest_clien
     *mock_state.next_token_status.lock().await = None;
     *mock_state.token_expiry_iso.lock().await = laravel::now().plus(60.minutes()).timestamp().to_string();
     let recovered = broker
-        .installation_token(2002, TokenScope::default())
+        .installation_token(inst_2002, TokenScope::default())
         .await
         .expect("recovered installation token");
     assert!(recovered.expose_secret().starts_with("ghs_inst_2002_"));

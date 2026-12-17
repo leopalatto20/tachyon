@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request, State};
 use axum::middleware::Next;
@@ -10,8 +9,9 @@ use http::{HeaderMap, StatusCode};
 use laravel::crypt::Encrypter;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
+use tachyon_shared::ApiErrorCode;
 
+use crate::http::api::ApiError;
 use crate::services::github::LiveWebhookSecret;
 use crate::support::{AAD_GITHUB_WEBHOOK_SECRET, SecretString, decrypt_envelope};
 
@@ -99,41 +99,41 @@ pub enum GitHubHmacError {
     InvalidSignature,
 }
 
-impl GitHubHmacError {
-    #[must_use]
-    pub fn status_and_payload(self) -> (StatusCode, ApiErrorResponse) {
-        match self {
+impl IntoResponse for GitHubHmacError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
             Self::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                ApiErrorResponse::new(
-                    ApiErrorCode::InvalidRequest,
-                    "webhook payload exceeds maximum allowed size",
-                ),
+                ApiErrorCode::InvalidRequest,
+                "webhook payload exceeds maximum allowed size",
             ),
             Self::InvalidBody => (
                 StatusCode::BAD_REQUEST,
-                ApiErrorResponse::new(ApiErrorCode::InvalidRequest, "failed to read webhook request body"),
+                ApiErrorCode::InvalidRequest,
+                "failed to read webhook request body",
             ),
             Self::SecretUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                ApiErrorResponse::new(ApiErrorCode::Internal, "webhook secret is not configured"),
+                ApiErrorCode::Internal,
+                "webhook secret is not configured",
             ),
             Self::MissingSignature => (
                 StatusCode::UNAUTHORIZED,
-                ApiErrorResponse::new(ApiErrorCode::Unauthenticated, "missing X-Hub-Signature-256 header"),
+                ApiErrorCode::Unauthenticated,
+                "missing X-Hub-Signature-256 header",
             ),
             Self::DuplicateSignature => (
                 StatusCode::UNAUTHORIZED,
-                ApiErrorResponse::new(
-                    ApiErrorCode::Unauthenticated,
-                    "multiple X-Hub-Signature-256 headers are not allowed",
-                ),
+                ApiErrorCode::Unauthenticated,
+                "multiple X-Hub-Signature-256 headers are not allowed",
             ),
             Self::MalformedSignature | Self::InvalidSignature => (
                 StatusCode::UNAUTHORIZED,
-                ApiErrorResponse::new(ApiErrorCode::Unauthenticated, "invalid webhook signature"),
+                ApiErrorCode::Unauthenticated,
+                "invalid webhook signature",
             ),
-        }
+        };
+        ApiError::new(status, code, message).into_response()
     }
 }
 
@@ -195,8 +195,7 @@ pub async fn github_hmac_middleware(State(state): State<GitHubHmacState>, reques
         .and_then(|value| value.trim().parse::<usize>().ok())
         && content_length > state.max_body_bytes
     {
-        let (status, payload) = GitHubHmacError::PayloadTooLarge.status_and_payload();
-        return (status, Json(payload)).into_response();
+        return GitHubHmacError::PayloadTooLarge.into_response();
     }
 
     let (parts, body) = request.into_parts();
@@ -206,32 +205,24 @@ pub async fn github_hmac_middleware(State(state): State<GitHubHmacState>, reques
     // as the byte cap is exceeded, ahead of secret decryption and HMAC hashing.
     let raw_body = match Bytes::from_request(limit_request, &()).await {
         Ok(bytes) if bytes.len() <= state.max_body_bytes => bytes,
-        Ok(_) => {
-            let (status, payload) = GitHubHmacError::PayloadTooLarge.status_and_payload();
-            return (status, Json(payload)).into_response();
-        }
+        Ok(_) => return GitHubHmacError::PayloadTooLarge.into_response(),
         Err(rejection) => {
             let error = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 GitHubHmacError::PayloadTooLarge
             } else {
                 GitHubHmacError::InvalidBody
             };
-            let (status, payload) = error.status_and_payload();
-            return (status, Json(payload)).into_response();
+            return error.into_response();
         }
     };
 
     let secret = match state.decrypt_secret() {
         Ok(secret) => secret,
-        Err(error) => {
-            let (status, payload) = error.status_and_payload();
-            return (status, Json(payload)).into_response();
-        }
+        Err(error) => return error.into_response(),
     };
 
     if let Err(error) = verify_github_signature(secret.as_bytes(), &parts.headers, &raw_body) {
-        let (status, payload) = error.status_and_payload();
-        return (status, Json(payload)).into_response();
+        return error.into_response();
     }
 
     let reconstructed = Request::from_parts(parts, Body::from(raw_body));

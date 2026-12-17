@@ -79,7 +79,7 @@ impl fmt::Display for SecretString {
 }
 
 /// Errors produced during envelope encryption or decryption.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EnvelopeError {
     #[error("failed to generate cryptographic randomness")]
     RandomGeneration,

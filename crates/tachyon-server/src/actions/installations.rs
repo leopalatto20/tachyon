@@ -3,11 +3,12 @@ use laravel::time::Timestamp;
 
 use crate::models::{AccountType, GithubInstallation, Repository};
 use crate::services::github::{GitHubCredentialBroker, GitHubInstallationSummary};
+use crate::support::{GitHubInstallationId, LocalInstallationId};
 
 /// Observed state of a GitHub App installation, from a webhook payload or `GET /app/installations`.
 #[derive(Debug, Clone)]
 pub struct InstallationSnapshot {
-    pub github_installation_id: i64,
+    pub github_installation_id: GitHubInstallationId,
     pub account_login: String,
     pub account_type: AccountType,
     pub target_id: i64,
@@ -21,7 +22,7 @@ impl InstallationSnapshot {
     #[must_use]
     pub fn from_summary(summary: &GitHubInstallationSummary) -> Self {
         Self {
-            github_installation_id: summary.id,
+            github_installation_id: GitHubInstallationId::new(summary.id),
             account_login: summary.account.login.clone(),
             account_type: account_type_from_github(&summary.account.account_type),
             target_id: summary.account.id,
@@ -41,7 +42,7 @@ pub async fn upsert_installation(
     broker: &GitHubCredentialBroker,
 ) -> laravel::Result<GithubInstallation> {
     let existing = GithubInstallation::query()
-        .filter(GithubInstallation::github_installation_id.eq(snapshot.github_installation_id))
+        .filter(GithubInstallation::github_installation_id.eq(snapshot.github_installation_id.get()))
         .first()
         .await?;
 
@@ -64,7 +65,7 @@ pub async fn upsert_installation(
         }
         None => {
             create!(GithubInstallation {
-                github_installation_id: snapshot.github_installation_id,
+                github_installation_id: snapshot.github_installation_id.get(),
                 account_login: snapshot.account_login,
                 account_type: snapshot.account_type,
                 target_id: snapshot.target_id,
@@ -78,8 +79,8 @@ pub async fn upsert_installation(
     };
 
     if newly_suspended {
-        disable_installation_repositories(installation.id).await?;
-        broker.evict_installation(installation.github_installation_id);
+        disable_installation_repositories(installation.local_id()).await?;
+        broker.evict_installation(installation.external_id());
     }
 
     Ok(installation)
@@ -88,11 +89,14 @@ pub async fn upsert_installation(
 /// Soft-suspend an installation: stamp `suspended_at`, disable its repositories, and evict cached tokens.
 ///
 /// Rows are never deleted, so repositories keep their configuration and job history.
-pub async fn suspend_installation(github_installation_id: i64, broker: &GitHubCredentialBroker) -> laravel::Result<()> {
+pub async fn suspend_installation(
+    github_installation_id: GitHubInstallationId,
+    broker: &GitHubCredentialBroker,
+) -> laravel::Result<()> {
     broker.evict_installation(github_installation_id);
 
     let Some(mut installation) = GithubInstallation::query()
-        .filter(GithubInstallation::github_installation_id.eq(github_installation_id))
+        .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
         .first()
         .await?
     else {
@@ -106,14 +110,14 @@ pub async fn suspend_installation(github_installation_id: i64, broker: &GitHubCr
         .await?;
     }
 
-    disable_installation_repositories(installation.id).await
+    disable_installation_repositories(installation.local_id()).await
 }
 
 /// Disable every registered repository of a local installation without touching their history.
-pub async fn disable_installation_repositories(installation_id: i64) -> laravel::Result<()> {
+pub async fn disable_installation_repositories(installation_id: LocalInstallationId) -> laravel::Result<()> {
     update!(
         Repository::query()
-            .filter(Repository::github_installation_id.eq(installation_id))
+            .filter(Repository::github_installation_id.eq(installation_id.get()))
             .filter(Repository::enabled.eq(true))
         { enabled: false }
     )

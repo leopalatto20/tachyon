@@ -6,6 +6,7 @@ use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, mod
 use laravel::time::Timestamp;
 
 use crate::models::{CacheEntry, GithubInstallation, WorkflowJob};
+use crate::support::{GitHubRepoId, LocalInstallationId};
 
 #[model]
 pub struct Repository {
@@ -40,6 +41,18 @@ pub struct Repository {
     pub workflow_jobs: HasMany<WorkflowJob>,
     #[has_many]
     pub cache_entries: HasMany<CacheEntry>,
+}
+
+impl Repository {
+    #[must_use]
+    pub const fn local_installation_id(&self) -> LocalInstallationId {
+        LocalInstallationId::new(self.github_installation_id)
+    }
+
+    #[must_use]
+    pub const fn external_repo_id(&self) -> GitHubRepoId {
+        GitHubRepoId::new(self.github_repo_id)
+    }
 }
 
 #[factory(Repository)]

@@ -7,19 +7,18 @@ use laravel::time::Timestamp;
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use tachyon_shared::{
-    ApiErrorCode, ApiErrorResponse, GithubAppManifest, GithubAppSetupRequest, GithubAppStatusResponse,
-    GithubManifestCallbackRequest, GithubManifestHookAttributes, GithubManifestStartRequest,
-    GithubManifestStartResponse,
+    ApiErrorCode, GithubAppManifest, GithubAppSetupRequest, GithubAppStatusResponse, GithubManifestCallbackRequest,
+    GithubManifestHookAttributes, GithubManifestStartRequest, GithubManifestStartResponse,
 };
 use thiserror::Error;
-use url::Url;
 
 use crate::config::github::GitHubConfig;
-use crate::models::{GITHUB_APP_SINGLETON_KEY, GithubApp, GithubInstallation, GithubManifestState};
+use crate::models::{ConfiguredVia, GithubInstallation, GithubManifestState};
 use crate::services::github::{
-    GitHubCredentialBroker, GitHubError, LiveWebhookSecret, load_singleton_github_app, validate_rsa_private_key_pem,
+    AppPairingCredentials, GitHubCredentialBroker, GitHubError, LiveWebhookSecret, ValidatedRsaPrivateKeyPem,
+    load_singleton_github_app,
 };
-use crate::support::SecretString;
+use crate::support::{GitHubAppId, HttpUrl, NonEmptyString, SecretString, trim_non_empty};
 
 const DEFAULT_APP_NAME: &str = "Tachyon CI";
 const STATE_TOKEN_BYTES: usize = 32;
@@ -49,31 +48,17 @@ pub enum PairingError {
     Internal(String),
 }
 
-impl PairingError {
-    #[must_use]
-    pub fn status_and_payload(&self) -> (StatusCode, ApiErrorResponse) {
-        match self {
-            Self::InvalidInput(message) => (
-                StatusCode::BAD_REQUEST,
-                ApiErrorResponse::new(ApiErrorCode::InvalidRequest, message.clone()),
-            ),
-            Self::InvalidState | Self::ExpiredState => (
-                StatusCode::BAD_REQUEST,
-                ApiErrorResponse::new(ApiErrorCode::InvalidRequest, self.to_string()),
-            ),
-            Self::StateAlreadyConsumed => (
-                StatusCode::CONFLICT,
-                ApiErrorResponse::new(ApiErrorCode::Conflict, self.to_string()),
-            ),
-            Self::Upstream(message) => (
-                StatusCode::BAD_GATEWAY,
-                ApiErrorResponse::new(ApiErrorCode::Internal, message.clone()),
-            ),
-            Self::Internal(message) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ApiErrorResponse::new(ApiErrorCode::Internal, message.clone()),
-            ),
-        }
+impl laravel::http::IntoResponse for PairingError {
+    fn into_response(self) -> laravel::http::Response {
+        let (status, code) = match &self {
+            Self::InvalidInput(_) | Self::InvalidState | Self::ExpiredState => {
+                (StatusCode::BAD_REQUEST, ApiErrorCode::InvalidRequest)
+            }
+            Self::StateAlreadyConsumed => (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+            Self::Upstream(_) => (StatusCode::BAD_GATEWAY, ApiErrorCode::Internal),
+            Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, ApiErrorCode::Internal),
+        };
+        crate::http::api::ApiError::new(status, code, self.to_string()).into_response()
     }
 }
 
@@ -114,7 +99,7 @@ pub async fn github_app_status() -> Result<GithubAppStatusResponse, PairingError
         name: app.name.clone(),
         html_url: app.html_url.clone(),
         webhook_url: Some(app.webhook_url.clone()),
-        configured_via: Some(app.configured_via_enum()),
+        configured_via: Some(app.configured_via.into()),
         has_private_key: !app.private_key_pem_enc.trim().is_empty(),
         has_webhook_secret: !app.webhook_secret_enc.trim().is_empty(),
         installation_count,
@@ -127,67 +112,14 @@ pub async fn import_manual_credentials(
     broker: &GitHubCredentialBroker,
     input: GithubAppSetupRequest,
 ) -> Result<GithubAppStatusResponse, PairingError> {
-    if input.app_id <= 0 {
-        return Err(PairingError::InvalidInput(
-            "app_id must be a positive integer".to_owned(),
-        ));
-    }
+    let credentials = parse_manual_credentials(input)?;
 
-    let slug = input.slug.trim().to_owned();
-    if slug.is_empty() {
-        return Err(PairingError::InvalidInput("slug is required".to_owned()));
-    }
-
-    let webhook_url = validate_http_url(&input.webhook_url, "webhook_url")?;
-
-    let pem = SecretString::new(input.private_key_pem);
-    validate_rsa_private_key_pem(pem.expose_secret())
-        .map_err(|err| PairingError::InvalidInput(format!("invalid private_key_pem: {err}")))?;
-
-    let webhook_secret = SecretString::new(input.webhook_secret);
-    if webhook_secret.expose_secret().trim().is_empty() {
-        return Err(PairingError::InvalidInput("webhook_secret is required".to_owned()));
-    }
-
-    let name = input
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let html_url = match input
-        .html_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(raw) => Some(validate_http_url(raw, "html_url")?),
-        None => None,
-    };
-
-    let _pairing_guard = broker.pairing_lock().lock().await;
-
-    let private_key_pem_enc = broker
-        .encrypt_private_key(&pem)
-        .map_err(|err| PairingError::Internal(err.to_string()))?;
-    let webhook_secret_enc = broker
-        .encrypt_webhook_secret(&webhook_secret)
+    let session = broker.begin_pairing().await;
+    session
+        .commit_credentials(credentials, async |_, _| Ok(()))
+        .await
         .map_err(|err| PairingError::Internal(err.to_string()))?;
 
-    upsert_singleton_github_app(UpsertGithubApp {
-        app_id: input.app_id,
-        slug,
-        name,
-        html_url,
-        webhook_url,
-        private_key_pem_enc,
-        webhook_secret_enc: webhook_secret_enc.clone(),
-        client_id: None,
-        configured_via: "manual".to_owned(),
-    })
-    .await?;
-
-    broker.reload_app_credentials(webhook_secret_enc);
     github_app_status().await
 }
 
@@ -201,21 +133,12 @@ pub async fn start_manifest_flow(
     let webhook_url = resolve_manifest_webhook_url(config, request.webhook_url.as_deref(), origin_hint)?;
     let control_plane_origin = resolve_control_plane_origin(origin_hint, &webhook_url)?;
 
-    let redirect_url = match request
-        .redirect_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(explicit) => validate_http_url(explicit, "redirect_url")?,
+    let redirect_url = match trim_non_empty(request.redirect_url.as_deref()) {
+        Some(explicit) => parse_http_url(explicit, "redirect_url")?.into_string(),
         None => format!("{control_plane_origin}/api/v1/github/manifest/callback"),
     };
 
-    let app_name = request
-        .app_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let app_name = trim_non_empty(request.app_name.as_deref())
         .unwrap_or(DEFAULT_APP_NAME)
         .to_owned();
 
@@ -229,7 +152,7 @@ pub async fn start_manifest_flow(
 
     create!(GithubManifestState {
         state_hash,
-        webhook_url: webhook_url.clone(),
+        webhook_url: webhook_url.as_str().to_owned(),
         expires_at,
     })
     .await
@@ -242,11 +165,12 @@ pub async fn start_manifest_flow(
     default_permissions.insert("contents".to_owned(), "read".to_owned());
     default_permissions.insert("metadata".to_owned(), "read".to_owned());
 
+    let webhook_url_str = webhook_url.into_string();
     let manifest = GithubAppManifest {
         name: app_name,
         url: control_plane_origin,
         hook_attributes: GithubManifestHookAttributes {
-            url: webhook_url.clone(),
+            url: webhook_url_str.clone(),
             active: true,
         },
         redirect_url: redirect_url.clone(),
@@ -261,12 +185,7 @@ pub async fn start_manifest_flow(
     };
 
     let web_base = config.normalized_web_base_url();
-    let action_url = match request
-        .organization
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    let action_url = match trim_non_empty(request.organization.as_deref()) {
         Some(org) => {
             let encoded_org: String = url::form_urlencoded::byte_serialize(org.as_bytes()).collect();
             format!("{web_base}/organizations/{encoded_org}/settings/apps/new?state={state}")
@@ -277,7 +196,7 @@ pub async fn start_manifest_flow(
     Ok(GithubManifestStartResponse {
         state,
         action_url,
-        webhook_url,
+        webhook_url: webhook_url_str,
         redirect_url,
         manifest,
         expires_at: expires_at.to_string(),
@@ -290,18 +209,16 @@ pub async fn complete_manifest_callback(
     broker: &GitHubCredentialBroker,
     input: GithubManifestCallbackRequest,
 ) -> Result<GithubAppStatusResponse, PairingError> {
-    let code = input.code.trim();
-    let state = input.state.trim();
-    if code.is_empty() || state.is_empty() {
+    let (Some(code), Some(state)) = (NonEmptyString::parse(&input.code), NonEmptyString::parse(&input.state)) else {
         return Err(PairingError::InvalidInput(
             "both `code` and `state` are required".to_owned(),
         ));
-    }
+    };
 
-    let _pairing_guard = broker.pairing_lock().lock().await;
+    let session = broker.begin_pairing().await;
 
-    let state_hash = sha256_hex(state);
-    let code_hash = sha256_hex(code);
+    let state_hash = sha256_hex(state.as_str());
+    let code_hash = sha256_hex(code.as_str());
 
     let mut manifest_state = GithubManifestState::query()
         .filter(GithubManifestState::state_hash.eq(&state_hash))
@@ -322,142 +239,123 @@ pub async fn complete_manifest_callback(
         return Err(PairingError::ExpiredState);
     }
 
-    let converted = broker
-        .client()
-        .convert_app_manifest(code)
+    let converted = session
+        .convert_app_manifest(code.as_str())
         .await
         .map_err(map_upstream_error)?;
 
-    let persist_result: Result<String, PairingError> = async {
-        validate_rsa_private_key_pem(converted.pem.expose_secret())
+    let converted_id = converted.id;
+    let converted_slug = converted.slug.clone();
+
+    let commit_result: Result<(), PairingError> = async {
+        let app_id = GitHubAppId::parse(converted.id)
+            .ok_or_else(|| PairingError::Upstream("GitHub returned a non-positive app id".to_owned()))?;
+        let slug = NonEmptyString::parse(&converted.slug)
+            .ok_or_else(|| PairingError::Upstream("GitHub returned a blank app slug".to_owned()))?;
+        let webhook_url = HttpUrl::parse(&manifest_state.webhook_url)
+            .map_err(|err| PairingError::Internal(format!("stored manifest webhook_url invalid: {err}")))?;
+        let html_url = match trim_non_empty(Some(&converted.html_url)) {
+            Some(raw) => Some(
+                HttpUrl::parse(raw)
+                    .map_err(|err| PairingError::Upstream(format!("GitHub returned an invalid html_url: {err}")))?,
+            ),
+            None => None,
+        };
+        let private_key_pem = ValidatedRsaPrivateKeyPem::parse(converted.pem)
             .map_err(|err| PairingError::Upstream(format!("GitHub returned an invalid RSA private key: {err}")))?;
 
-        let private_key_pem_enc = broker
-            .encrypt_private_key(&converted.pem)
-            .map_err(|err| PairingError::Internal(err.to_string()))?;
-        let webhook_secret_enc = broker
-            .encrypt_webhook_secret(&converted.webhook_secret)
-            .map_err(|err| PairingError::Internal(err.to_string()))?;
-
-        let app_data = UpsertGithubApp {
-            app_id: converted.id,
-            slug: converted.slug.clone(),
-            name: Some(converted.name.clone()),
-            html_url: Some(converted.html_url.clone()),
-            webhook_url: manifest_state.webhook_url.clone(),
-            private_key_pem_enc,
-            webhook_secret_enc: webhook_secret_enc.clone(),
-            client_id: converted.client_id.clone(),
-            configured_via: "manifest".to_owned(),
+        let credentials = AppPairingCredentials {
+            app_id,
+            slug,
+            name: NonEmptyString::parse(&converted.name),
+            html_url,
+            webhook_url,
+            private_key_pem,
+            webhook_secret: converted.webhook_secret,
+            client_id: converted.client_id,
+            configured_via: ConfiguredVia::Manifest,
         };
 
-        db::transaction(async |_| {
-            upsert_singleton_github_app(app_data)
-                .await
-                .map_err(|err| laravel::Error::msg(err.to_string()))?;
-            update!(manifest_state {
-                consumed_at: Some(now),
-                conversion_code_hash: Some(code_hash),
-                created_app_id: Some(converted.id),
+        session
+            .commit_credentials(credentials, async move |_, committed_app_id| {
+                update!(manifest_state {
+                    consumed_at: Some(now),
+                    conversion_code_hash: Some(code_hash),
+                    created_app_id: Some(committed_app_id.get()),
+                })
+                .await?;
+                Ok(())
             })
-            .await?;
-            Ok(())
-        })
-        .await
-        .map_err(|err| PairingError::Internal(err.to_string()))?;
+            .await
+            .map_err(|err| PairingError::Internal(err.to_string()))?;
 
-        Ok(webhook_secret_enc)
+        Ok(())
     }
     .await;
 
-    let webhook_secret_enc = match persist_result {
-        Ok(enc) => enc,
-        Err(err) => {
-            tracing::error!(
-                app_id = converted.id,
-                slug = %converted.slug,
-                error = %err,
-                "GitHub App was created upstream via manifest conversion but local persistence failed; delete the orphaned App on GitHub or import credentials manually"
-            );
-            return Err(err);
-        }
-    };
+    if let Err(err) = commit_result {
+        tracing::error!(
+            app_id = converted_id,
+            slug = %converted_slug,
+            error = %err,
+            "GitHub App was created upstream via manifest conversion but local persistence failed; delete the orphaned App on GitHub or import credentials manually"
+        );
+        return Err(err);
+    }
 
-    broker.reload_app_credentials(webhook_secret_enc);
     github_app_status().await
 }
 
-struct UpsertGithubApp {
-    app_id: i64,
-    slug: String,
-    name: Option<String>,
-    html_url: Option<String>,
-    webhook_url: String,
-    private_key_pem_enc: String,
-    webhook_secret_enc: String,
-    client_id: Option<String>,
-    configured_via: String,
-}
+fn parse_manual_credentials(input: GithubAppSetupRequest) -> Result<AppPairingCredentials, PairingError> {
+    let app_id = GitHubAppId::parse(input.app_id)
+        .ok_or_else(|| PairingError::InvalidInput("app_id must be a positive integer".to_owned()))?;
+    let slug =
+        NonEmptyString::parse(&input.slug).ok_or_else(|| PairingError::InvalidInput("slug is required".to_owned()))?;
+    let webhook_url = parse_http_url(&input.webhook_url, "webhook_url")?;
+    let private_key_pem = ValidatedRsaPrivateKeyPem::parse(SecretString::new(input.private_key_pem))
+        .map_err(|err| PairingError::InvalidInput(format!("invalid private_key_pem: {err}")))?;
 
-async fn upsert_singleton_github_app(data: UpsertGithubApp) -> Result<GithubApp, PairingError> {
-    if let Some(mut existing) = load_singleton_github_app()
-        .await
-        .map_err(|err| PairingError::Internal(err.to_string()))?
-    {
-        update!(existing {
-            app_id: data.app_id,
-            slug: data.slug,
-            name: data.name,
-            html_url: data.html_url,
-            webhook_url: data.webhook_url,
-            private_key_pem_enc: data.private_key_pem_enc,
-            webhook_secret_enc: data.webhook_secret_enc,
-            client_id: data.client_id,
-            configured_via: data.configured_via,
-        })
-        .await
-        .map_err(|err| PairingError::Internal(err.to_string()))?;
-        return Ok(existing);
+    let webhook_secret = SecretString::new(input.webhook_secret);
+    if webhook_secret.expose_secret().trim().is_empty() {
+        return Err(PairingError::InvalidInput("webhook_secret is required".to_owned()));
     }
 
-    create!(GithubApp {
-        singleton_key: GITHUB_APP_SINGLETON_KEY,
-        app_id: data.app_id,
-        slug: data.slug,
-        name: data.name,
-        html_url: data.html_url,
-        webhook_url: data.webhook_url,
-        private_key_pem_enc: data.private_key_pem_enc,
-        webhook_secret_enc: data.webhook_secret_enc,
-        client_id: data.client_id,
-        configured_via: data.configured_via,
+    let name = NonEmptyString::parse_optional(input.name.as_deref());
+    let html_url = match trim_non_empty(input.html_url.as_deref()) {
+        Some(raw) => Some(parse_http_url(raw, "html_url")?),
+        None => None,
+    };
+
+    Ok(AppPairingCredentials {
+        app_id,
+        slug,
+        name,
+        html_url,
+        webhook_url,
+        private_key_pem,
+        webhook_secret,
+        client_id: None,
+        configured_via: ConfiguredVia::Manual,
     })
-    .await
-    .map_err(|err| PairingError::Internal(err.to_string()))
 }
 
 fn resolve_manifest_webhook_url(
     config: &GitHubConfig,
     explicit: Option<&str>,
     origin_hint: &RequestOriginHint,
-) -> Result<String, PairingError> {
-    if let Some(raw) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
-        return validate_http_url(raw, "webhook_url");
+) -> Result<HttpUrl, PairingError> {
+    if let Some(raw) = trim_non_empty(explicit) {
+        return parse_http_url(raw, "webhook_url");
     }
 
     if let Some(configured) = config.configured_webhook_url() {
-        return validate_http_url(&configured, "webhook_url");
+        return parse_http_url(&configured, "webhook_url");
     }
 
-    if let Some(host) = origin_hint
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(host) = trim_non_empty(origin_hint.host.as_deref()) {
         let scheme = infer_scheme(origin_hint.proto.as_deref(), host);
         let candidate = format!("{scheme}://{host}/webhooks/github");
-        return validate_http_url(&candidate, "webhook_url");
+        return parse_http_url(&candidate, "webhook_url");
     }
 
     Err(PairingError::InvalidInput(
@@ -465,27 +363,23 @@ fn resolve_manifest_webhook_url(
     ))
 }
 
-fn resolve_control_plane_origin(origin_hint: &RequestOriginHint, webhook_url: &str) -> Result<String, PairingError> {
-    if let Some(host) = origin_hint
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+fn resolve_control_plane_origin(
+    origin_hint: &RequestOriginHint,
+    webhook_url: &HttpUrl,
+) -> Result<String, PairingError> {
+    if let Some(host) = trim_non_empty(origin_hint.host.as_deref()) {
         let scheme = infer_scheme(origin_hint.proto.as_deref(), host);
         let candidate = format!("{scheme}://{host}");
-        let parsed = Url::parse(&candidate)
+        let parsed = HttpUrl::parse(&candidate)
             .map_err(|err| PairingError::InvalidInput(format!("invalid request host `{host}`: {err}")))?;
-        return Ok(parsed.origin().ascii_serialization());
+        return Ok(parsed.origin());
     }
 
-    let parsed =
-        Url::parse(webhook_url).map_err(|err| PairingError::InvalidInput(format!("invalid webhook_url: {err}")))?;
-    Ok(parsed.origin().ascii_serialization())
+    Ok(webhook_url.origin())
 }
 
 fn infer_scheme(forwarded_proto: Option<&str>, host: &str) -> &'static str {
-    if let Some(proto) = forwarded_proto.map(str::trim) {
+    if let Some(proto) = trim_non_empty(forwarded_proto) {
         if proto.eq_ignore_ascii_case("https") {
             return "https";
         }
@@ -505,16 +399,8 @@ fn infer_scheme(forwarded_proto: Option<&str>, host: &str) -> &'static str {
     }
 }
 
-fn validate_http_url(raw: &str, field: &str) -> Result<String, PairingError> {
-    let trimmed = raw.trim();
-    let parsed =
-        Url::parse(trimmed).map_err(|err| PairingError::InvalidInput(format!("{field} must be a valid URL: {err}")))?;
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        return Err(PairingError::InvalidInput(format!(
-            "{field} must use http or https scheme"
-        )));
-    }
-    Ok(parsed.to_string())
+fn parse_http_url(raw: &str, field: &str) -> Result<HttpUrl, PairingError> {
+    HttpUrl::parse(raw).map_err(|err| PairingError::InvalidInput(format!("{field} {err}")))
 }
 
 fn generate_csrf_state() -> Result<String, PairingError> {

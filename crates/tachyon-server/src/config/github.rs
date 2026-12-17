@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use laravel::config::Section;
 
+use crate::support::trim_non_empty;
+
 /// Default GitHub REST API base URL.
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
 
@@ -82,25 +84,16 @@ impl GitHubConfig {
     /// Resolve a configured public webhook URL from explicit config or Tailscale Funnel host.
     #[must_use]
     pub fn configured_webhook_url(&self) -> Option<String> {
-        if let Some(url) = self
-            .webhook_public_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(url) = trim_non_empty(self.webhook_public_url.as_deref()) {
             return Some(url.to_owned());
         }
 
-        self.tailscale_funnel_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|host| {
-                let host = host
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .trim_end_matches('/');
-                format!("https://{host}/webhooks/github")
-            })
+        trim_non_empty(self.tailscale_funnel_host.as_deref()).map(|host| {
+            let host = host
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            format!("https://{host}/webhooks/github")
+        })
     }
 }

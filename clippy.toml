@@ -11,6 +11,7 @@ disallowed-methods = [
     { path = "std::process::exit", reason = "Return `std::process::ExitCode` from `main()` instead of abruptly terminating without running destructors." },
     { path = "std::env::set_var", reason = "Mutating process environment is racy under parallel tests; pass configuration explicitly." },
     { path = "std::env::remove_var", reason = "Mutating process environment is racy under parallel tests; pass configuration explicitly." },
+    { path = "reqwest::get", reason = "Use a configured `reqwest::Client` with an explicit timeout instead of the unbounded global client." },
 ]
 
 disallowed-types = [

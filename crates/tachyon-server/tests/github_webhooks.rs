@@ -9,6 +9,7 @@ use app::models::{
 };
 use app::services::JobCancellationRegistry;
 use app::services::github::{GitHubCredentialBroker, TokenScope};
+use app::support::GitHubInstallationId;
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use reqwest::StatusCode;
@@ -592,18 +593,19 @@ async fn installation_lifecycle_soft_suspends_and_preserves_history() {
         .deliver("workflow_job", &completed(50, "success", json!([])))
         .await;
 
+    let installation_id = GitHubInstallationId::new(INSTALLATION_ID);
     let cache_token = async || {
         harness
             .server
             .app
             .scope(async || {
                 broker
-                    .installation_token(INSTALLATION_ID, TokenScope::default())
+                    .installation_token(installation_id, TokenScope::default())
                     .await
                     .expect("mint installation token");
             })
             .await;
-        assert!(broker.has_cached_tokens(INSTALLATION_ID));
+        assert!(broker.has_cached_tokens(installation_id));
     };
     let snapshot = async || {
         harness
@@ -633,7 +635,7 @@ async fn installation_lifecycle_soft_suspends_and_preserves_history() {
     assert_eq!(ack["status"], "processed");
     assert_eq!(snapshot().await, (false, true, 1));
     assert!(
-        !broker.has_cached_tokens(INSTALLATION_ID),
+        !broker.has_cached_tokens(installation_id),
         "suspend must evict cached tokens"
     );
 
@@ -656,7 +658,7 @@ async fn installation_lifecycle_soft_suspends_and_preserves_history() {
     assert_eq!(ack["status"], "processed");
     assert_eq!(snapshot().await, (false, true, 1));
     assert!(
-        !broker.has_cached_tokens(INSTALLATION_ID),
+        !broker.has_cached_tokens(installation_id),
         "delete must evict cached tokens"
     );
 

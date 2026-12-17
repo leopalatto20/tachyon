@@ -1,3 +1,7 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
 use std::collections::HashMap;
 
 use app::models::{
@@ -358,4 +362,90 @@ async fn workflow_jobs_job_events_and_cache_entries_crud_and_constraints(app: Ap
     app.assert_model_missing(&cache).await;
 
     Ok(())
+}
+
+#[tokio::test]
+async fn write_transaction_serializes_concurrent_sqlite_read_then_write_transactions() {
+    let (db_url, db_path) = common::unique_sqlite_url("write-tx-regression");
+    let application = app::testing::configure().with_envs([("DATABASE_URL", db_url)]).create();
+    application.boot().await.expect("boot app");
+
+    let repo_id = application
+        .scope(async || {
+            let repo = Repository::factory().create().await.expect("create repo");
+            repo.id
+        })
+        .await;
+
+    let app_a = application.clone();
+    let app_b = application.clone();
+    let task_a = tokio::spawn(async move {
+        app_a
+            .scope(async || {
+                app::support::write_transaction(async |_| {
+                    let count = WorkflowJob::query()
+                        .filter(WorkflowJob::repository_id.eq(repo_id))
+                        .count()
+                        .await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    create!(WorkflowJob {
+                        repository_id: repo_id,
+                        github_job_id: 900_001_i64,
+                        github_run_id: 900_001_i64,
+                        job_name: format!("job-a-{count}"),
+                        status: WorkflowJobStatus::Queued,
+                    })
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    let task_b = tokio::spawn(async move {
+        app_b
+            .scope(async || {
+                app::support::write_transaction(async |_| {
+                    let count = WorkflowJob::query()
+                        .filter(WorkflowJob::repository_id.eq(repo_id))
+                        .count()
+                        .await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    create!(WorkflowJob {
+                        repository_id: repo_id,
+                        github_job_id: 900_002_i64,
+                        github_run_id: 900_002_i64,
+                        job_name: format!("job-b-{count}"),
+                        status: WorkflowJobStatus::Queued,
+                    })
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    let (res_a, res_b) = tokio::join!(task_a, task_b);
+    res_a
+        .expect("task_a join")
+        .expect("concurrent write_transaction A must not fail with SQLITE_BUSY");
+    res_b
+        .expect("task_b join")
+        .expect("concurrent write_transaction B must not fail with SQLITE_BUSY");
+
+    let total = application
+        .scope(async || {
+            WorkflowJob::query()
+                .filter(WorkflowJob::repository_id.eq(repo_id))
+                .count()
+                .await
+                .expect("count jobs")
+        })
+        .await;
+    assert_eq!(total, 2);
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
 }

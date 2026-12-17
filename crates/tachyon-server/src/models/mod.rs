@@ -9,7 +9,7 @@ mod user;
 mod workflow_job;
 
 pub use cache_entry::{CacheCompression, CacheEntry, CacheEntryFactory, CacheEntryStatus};
-pub use github_app::{GITHUB_APP_SINGLETON_KEY, GithubApp, GithubManifestState};
+pub use github_app::{ConfiguredVia, GITHUB_APP_SINGLETON_KEY, GithubApp, GithubManifestState};
 pub use github_installation::{AccountType, GithubInstallation, GithubInstallationFactory};
 pub use job_event::{JobEvent, JobEventFactory, JobEventLevel, JobEventType};
 pub use repository::{Repository, RepositoryFactory};

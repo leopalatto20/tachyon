@@ -4,6 +4,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::models::Repository;
+use crate::support::{GitHubInstallationId, LocalInstallationId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +30,18 @@ pub struct GithubInstallation {
 
     #[has_many]
     pub repositories: HasMany<Repository>,
+}
+
+impl GithubInstallation {
+    #[must_use]
+    pub const fn local_id(&self) -> LocalInstallationId {
+        LocalInstallationId::new(self.id)
+    }
+
+    #[must_use]
+    pub const fn external_id(&self) -> GitHubInstallationId {
+        GitHubInstallationId::new(self.github_installation_id)
+    }
 }
 
 #[factory(GithubInstallation)]

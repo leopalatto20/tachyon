@@ -21,7 +21,7 @@ const PKCS8_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
 const PKCS8_END: &str = "-----END PRIVATE KEY-----";
 
 /// Errors returned when parsing a GitHub App private key or signing an RS256 App JWT.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum JwtError {
     #[error("private key PEM must be a valid PKCS#1 or PKCS#8 RSA private key")]
     InvalidPem,
@@ -45,6 +45,23 @@ pub struct AppJwtClaims {
     pub iat: i64,
     pub exp: i64,
     pub iss: String,
+}
+
+/// A validated PKCS#1 or PKCS#8 RSA private key PEM wrapped in a zeroizing, redacting secret.
+#[derive(Clone, Debug)]
+pub struct ValidatedRsaPrivateKeyPem(SecretString);
+
+impl ValidatedRsaPrivateKeyPem {
+    /// Parse and validate that `pem` is a usable PKCS#1 or PKCS#8 RSA private key.
+    pub fn parse(pem: SecretString) -> Result<Self, JwtError> {
+        parse_rsa_key_pair(pem.expose_secret())?;
+        Ok(Self(pem))
+    }
+
+    #[must_use]
+    pub fn as_secret(&self) -> &SecretString {
+        &self.0
+    }
 }
 
 /// Validate that a PEM string parses as a usable PKCS#1 or PKCS#8 RSA private key.
