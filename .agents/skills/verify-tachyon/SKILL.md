@@ -10,7 +10,7 @@ Tachyon runs two workspace binaries (`tachyon-server` and `tachyon`) over four u
 1. **Control Plane** (`127.0.0.1:<control_port>`, default `8000`) — Tailscale-IAP-protected JSON API (`/api/v1/health`, `/api/v1/version`, `/api/v1/github/*`, `/api/v1/repos`, `/api/v1/poll`, `/api/v1/runs*`, `/api/v1/jobs/*`, `/api/v1/host/*`), Laravel health (`/up`), and Inertia/React UI (`/`).
 2. **Webhook Ingress** (`127.0.0.1:<webhook_port>`, default `8001`) — GitHub HMAC-SHA256 webhook endpoint (`POST /webhooks/github` only; all other routes return `404`) that projects `workflow_job` and installation events into SQLite.
 3. **Container Ingress** (`127.0.0.1:<cache_port>` during verification; prefers `172.17.0.1` in production, default `8002`) — `CacheJobToken`-protected job-container endpoint (`GET /v1/cache/health` only; all other routes return `404`).
-4. **CLI (`tachyon`)** — `tachyon version [--json]` and `tachyon health --url <url> [--json]`.
+4. **CLI (`tachyon`)** — dual-audience control-plane CLI (`--host`, `--json`, XDG config via `connect <url>`, `version`, `health`, `github`, `repo`, `poll`, `runs`, `logs [--follow]`, `host`, `cache`, semantic exit codes `0/1/2/3`).
 5. **SQLite persistence & bootstrap** — Forward-only migrations (`tachyon-server migrate`) and idempotent startup reconciliation of `runner_nodes` and `runner_slots`.
 
 Instances are **fully isolated**: every run allocates three free ephemeral loopback ports, a fresh SQLite database under `/tmp/tachyon-verify-run-<run_id>/`, fresh per-run `APP_KEY` / webhook / cache secrets, and binds Container Ingress explicitly to `127.0.0.1` (`--cache-bind 127.0.0.1`). Concurrent runs do not collide.
@@ -93,7 +93,7 @@ Use `.agents/skills/verify-tachyon/scripts/control-tachyon` with `TACHYON_VERIFY
 - **Tachyon CLI:**
   ```sh
   eval "$(.agents/skills/verify-tachyon/scripts/control-tachyon env)"
-  .agents/skills/verify-tachyon/scripts/control-tachyon cli -- health --url "$CONTROL_PLANE_URL" --json
+  .agents/skills/verify-tachyon/scripts/control-tachyon cli -- --host "$CONTROL_PLANE_URL" --json health
   ```
 - **SQLite read-only state inspection:**
   ```sh

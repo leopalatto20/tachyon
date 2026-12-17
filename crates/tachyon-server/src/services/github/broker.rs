@@ -18,7 +18,7 @@ use crate::services::github::error::GitHubError;
 use crate::services::github::jwt::{ValidatedRsaPrivateKeyPem, sign_app_jwt};
 use crate::support::{
     AAD_GITHUB_PRIVATE_KEY_PEM, AAD_GITHUB_WEBHOOK_SECRET, GitHubAppId, GitHubInstallationId, GitHubRepoId, HttpUrl,
-    NonEmptyString, SecretString, decrypt_envelope, encrypt_envelope,
+    NonEmptyString, SecretString, decrypt_envelope, encrypt_envelope, write_transaction,
 };
 
 /// Shared, hot-reloadable handle to the active GitHub App's envelope-encrypted webhook secret.
@@ -130,7 +130,7 @@ impl PairingSession<'_> {
             configured_via: credentials.configured_via,
         };
 
-        let saved = db::transaction(async |tx| {
+        let saved = write_transaction(async |tx| {
             let app = upsert_singleton_github_app(app_data).await?;
             after_upsert(tx, app_id).await?;
             Ok(app)

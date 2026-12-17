@@ -3743,6 +3743,7 @@ dependencies = [
  "clap",
  "predicates",
  "reqwest",
+ "serde",
  "serde_json",
  "tachyon-shared",
  "thiserror",

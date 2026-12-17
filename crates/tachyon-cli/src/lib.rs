@@ -1,225 +1,218 @@
+pub mod client;
+pub mod commands;
+pub mod config;
+pub mod error;
+pub mod output;
+pub mod sse;
+
 use std::io::Write;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tachyon_shared::{HealthResponse, JobLogsResponse};
-use thiserror::Error;
-use url::Url;
+use serde::Serialize;
+use tachyon_shared::{HealthResponse, HealthStatus};
 
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::client::TachyonClient;
+use crate::commands::cache::CacheCommand;
+use crate::commands::github::GithubCommand;
+use crate::commands::host::HostCommand;
+use crate::commands::logs::LogsArgs;
+use crate::commands::poll::PollArgs;
+use crate::commands::repo::RepoCommand;
+use crate::commands::runs::RunsCommand;
+use crate::config::{CliEnv, ServerUrl, resolve_host, save_host_atomically};
+use crate::error::{CliError, EXIT_SUCCESS};
+use crate::output::{OutputStyle, Tone, write_json};
 
-/// Command-line interface for interacting with Tachyon.
+/// Dual-audience control-plane CLI for Tachyon (humans + coding agents).
 #[derive(Debug, Parser)]
-#[command(name = "tachyon", version, about = "Tachyon CLI")]
+#[command(name = "tachyon", version, about = "Tachyon Control Plane CLI")]
 pub struct Cli {
+    /// Base URL of the Tachyon Control Plane (overrides `TACHYON_HOST` and XDG config).
+    #[arg(long, global = true)]
+    pub host: Option<String>,
+
+    /// Emit machine-readable JSON (or JSON Lines for streaming commands) on stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Print CLI metadata and version information.
-    Version {
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Probe a running Tachyon server's `/api/v1/health` endpoint.
-    Health {
-        /// Base URL of the Tachyon Control Plane (Tailscale Serve URL, or loopback URL when dev bypass is enabled).
-        #[arg(long, default_value = "http://127.0.0.1:8000")]
+    /// Print CLI metadata and version information (offline).
+    Version,
+
+    /// Probe the Tachyon Control Plane `/api/v1/health` endpoint.
+    Health,
+
+    /// Verify `/api/v1/health` on `<url>` and persist it to the XDG config file (`0600`).
+    Connect {
+        /// Base URL of the Tachyon Control Plane (e.g. `https://tachyon.tailnet.ts.net`).
         url: String,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
     },
-    /// Fetch persisted NVMe step-indexed logs for a workflow job (`GET /api/v1/jobs/:id/logs`).
-    Logs {
-        /// Tachyon workflow job ID.
-        job_id: i64,
-        /// Base URL of the Tachyon Control Plane.
-        #[arg(long, default_value = "http://127.0.0.1:8000")]
-        url: String,
-        /// Filter logs to a single step number.
-        #[arg(long)]
-        step: Option<i64>,
-        /// Show only logs belonging to failed steps.
-        #[arg(long)]
-        failed_only: bool,
-        /// Return only the last N matching lines.
-        #[arg(long)]
-        tail: Option<usize>,
-        /// Output machine-readable JSON.
-        #[arg(long)]
-        json: bool,
+
+    /// Inspect or pair the GitHub App installation.
+    Github {
+        #[command(subcommand)]
+        command: GithubCommand,
+    },
+
+    /// Manage Tachyon repositories.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+
+    /// Watch workflow runs with a client-side blocking query loop (exit codes: 0=ok, 1=failed, 3=timeout).
+    Poll(PollArgs),
+
+    /// Inspect, cancel, or re-run workflow runs and jobs.
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
+    },
+
+    /// Fetch step-indexed NVMe job logs or follow live logs over resumable SSE (`--follow`).
+    Logs(LogsArgs),
+
+    /// Inspect local runner host telemetry or cordon/uncordon admission.
+    Host {
+        #[command(subcommand)]
+        command: HostCommand,
+    },
+
+    /// Inspect or prune the local NVMe build cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
     },
 }
 
-#[derive(Debug, Error)]
-pub enum CliError {
-    #[error("invalid server URL `{url}`: {reason}")]
-    InvalidUrl { url: String, reason: String },
-    #[error("failed to build HTTP client: {0}")]
-    HttpClient(#[source] reqwest::Error),
-    #[error("request to `{url}` failed: {source}")]
-    RequestFailed {
-        url: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("server returned HTTP {status} from `{url}`")]
-    UnexpectedStatus { url: String, status: u16 },
-    #[error("failed to decode server response from `{url}`: {source}")]
-    InvalidResponse {
-        url: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("failed to serialize output: {0}")]
-    Serialization(#[from] serde_json::Error),
-    #[error("failed to write output: {0}")]
-    Io(#[from] std::io::Error),
+#[derive(Debug, Serialize)]
+struct VersionOutput<'a> {
+    name: &'a str,
+    version: &'a str,
 }
 
-/// Parsed Control Plane base URL guaranteed to use `http://` or `https://`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServerUrl(String);
-
-impl ServerUrl {
-    fn parse(raw: &str) -> Result<Self, CliError> {
-        let trimmed = raw.trim().trim_end_matches('/');
-        let parsed = Url::parse(trimmed).map_err(|err| CliError::InvalidUrl {
-            url: raw.to_owned(),
-            reason: err.to_string(),
-        })?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(CliError::InvalidUrl {
-                url: raw.to_owned(),
-                reason: "expected an http:// or https:// URL".to_owned(),
-            });
-        }
-        Ok(Self(trimmed.to_owned()))
-    }
-
-    fn endpoint(&self, path: &str) -> String {
-        format!("{}{path}", self.0)
-    }
+#[derive(Debug, Serialize)]
+struct ConnectOutput {
+    host: String,
+    config_path: String,
+    health: HealthResponse,
 }
 
-/// Execute the parsed CLI command, writing output to `out`.
-pub async fn run(cli: Cli, out: &mut impl Write) -> Result<(), CliError> {
+/// Execute the parsed CLI command, writing primary output exclusively to `out`.
+///
+/// Returns the semantic process exit code (`0` success, `1` operational/failed-CI error,
+/// `2` usage/config error, `3` poll timeout).
+pub async fn run(cli: Cli, env: &CliEnv, style: OutputStyle, out: &mut impl Write) -> Result<u8, CliError> {
     match cli.command {
-        Command::Version { json } => {
-            if json {
-                let payload = serde_json::json!({
-                    "name": "tachyon",
-                    "version": env!("CARGO_PKG_VERSION"),
-                });
-                writeln!(out, "{}", serde_json::to_string(&payload)?)?;
+        Command::Version => {
+            if style.json {
+                write_json(
+                    out,
+                    &VersionOutput {
+                        name: "tachyon",
+                        version: env!("CARGO_PKG_VERSION"),
+                    },
+                )?;
             } else {
                 writeln!(out, "tachyon {}", env!("CARGO_PKG_VERSION"))?;
             }
-            Ok(())
+            Ok(EXIT_SUCCESS)
         }
-        Command::Health { url, json } => {
+        Command::Connect { url } => {
             let server = ServerUrl::parse(&url)?;
-            let endpoint = server.endpoint("/api/v1/health");
-            let client = build_http_client()?;
-            let response = client
-                .get(&endpoint)
-                .send()
-                .await
-                .map_err(|source| CliError::RequestFailed {
-                    url: endpoint.clone(),
-                    source,
-                })?;
+            let config_path = env.config_path().ok_or(CliError::MissingConfigDir)?;
+            let client = TachyonClient::new(server.clone())?;
+            let health: HealthResponse = client.get_json("/api/v1/health", &[]).await?;
+            save_host_atomically(&config_path, &server)?;
 
-            if !response.status().is_success() {
-                return Err(CliError::UnexpectedStatus {
-                    url: endpoint,
-                    status: response.status().as_u16(),
-                });
-            }
-
-            let health: HealthResponse = response
-                .json()
-                .await
-                .map_err(|source| CliError::InvalidResponse { url: endpoint, source })?;
-
-            if json {
-                writeln!(out, "{}", serde_json::to_string(&health)?)?;
+            if style.json {
+                write_json(
+                    out,
+                    &ConnectOutput {
+                        host: server.as_str().to_owned(),
+                        config_path: config_path.display().to_string(),
+                        health,
+                    },
+                )?;
             } else {
-                writeln!(out, "{} {} ({:?})", health.service, health.version, health.status)?;
+                writeln!(
+                    out,
+                    "Connected to {} ({} {}, {})",
+                    server.as_str(),
+                    health.service,
+                    health.version,
+                    health_status_label(health.status, style)
+                )?;
+                writeln!(out, "Saved host to {}", config_path.display())?;
             }
-            Ok(())
+            Ok(EXIT_SUCCESS)
         }
-        Command::Logs {
-            job_id,
-            url,
-            step,
-            failed_only,
-            tail,
-            json,
-        } => {
-            let server = ServerUrl::parse(&url)?;
-            let mut query_parts = Vec::new();
-            if let Some(step_num) = step {
-                query_parts.push(format!("step={step_num}"));
-            }
-            if failed_only {
-                query_parts.push("failed_only=true".to_owned());
-            }
-            if let Some(tail_lines) = tail {
-                query_parts.push(format!("tail={tail_lines}"));
-            }
-            let path = if query_parts.is_empty() {
-                format!("/api/v1/jobs/{job_id}/logs")
+        Command::Health => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            let health: HealthResponse = client.get_json("/api/v1/health", &[]).await?;
+            if style.json {
+                write_json(out, &health)?;
             } else {
-                format!("/api/v1/jobs/{job_id}/logs?{}", query_parts.join("&"))
-            };
-            let endpoint = server.endpoint(&path);
-            let client = build_http_client()?;
-            let response = client
-                .get(&endpoint)
-                .send()
-                .await
-                .map_err(|source| CliError::RequestFailed {
-                    url: endpoint.clone(),
-                    source,
-                })?;
-
-            if !response.status().is_success() {
-                return Err(CliError::UnexpectedStatus {
-                    url: endpoint,
-                    status: response.status().as_u16(),
-                });
+                writeln!(
+                    out,
+                    "{} {} ({})",
+                    health.service,
+                    health.version,
+                    health_status_label(health.status, style)
+                )?;
             }
-
-            let logs: JobLogsResponse = response
-                .json()
-                .await
-                .map_err(|source| CliError::InvalidResponse { url: endpoint, source })?;
-
-            if json {
-                writeln!(out, "{}", serde_json::to_string(&logs)?)?;
-            } else {
-                for entry in &logs.lines {
-                    if let Some(step_num) = entry.step_number {
-                        writeln!(out, "[step {step_num}] {}", entry.line)?;
-                    } else {
-                        writeln!(out, "{}", entry.line)?;
-                    }
-                }
-            }
-            Ok(())
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Github { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::github::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Repo { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::repo::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Poll(args) => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::poll::run(args, &client, style, out).await
+        }
+        Command::Runs { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::runs::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Logs(args) => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::logs::run(args, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Host { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::host::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
+        }
+        Command::Cache { command } => {
+            let client = build_configured_client(cli.host.as_deref(), env)?;
+            commands::cache::run(command, &client, style, out).await?;
+            Ok(EXIT_SUCCESS)
         }
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client, CliError> {
-    reqwest::Client::builder()
-        .timeout(DEFAULT_HTTP_TIMEOUT)
-        .user_agent(format!("tachyon-cli/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(CliError::HttpClient)
+fn build_configured_client(cli_host: Option<&str>, env: &CliEnv) -> Result<TachyonClient, CliError> {
+    let server = resolve_host(cli_host, env)?.ok_or(CliError::MissingHost)?;
+    TachyonClient::new(server)
+}
+
+fn health_status_label(status: HealthStatus, style: OutputStyle) -> String {
+    match status {
+        HealthStatus::Ok => style.tone("ok", Tone::Green),
+        HealthStatus::Degraded => style.tone("degraded", Tone::Yellow),
+    }
 }
