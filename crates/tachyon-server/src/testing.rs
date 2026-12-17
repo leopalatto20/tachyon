@@ -7,6 +7,15 @@ pub fn create() -> Application {
 }
 
 pub fn configure() -> ApplicationBuilder {
+    configure_without_refresh().refresh_database()
+}
+
+pub fn configure_without_refresh() -> ApplicationBuilder {
+    let proxy_ca_dir = std::env::temp_dir()
+        .join(format!("tachyon-testing-ca-{}", uuid::Uuid::new_v4()))
+        .display()
+        .to_string();
+
     crate::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -28,17 +37,7 @@ pub fn configure() -> ApplicationBuilder {
             ("SEARCH_ENGINE", "database"),
             ("SESSION_DRIVER", "memory"),
             ("SMS_SENDER", "log"),
-            (
-                "TACHYON_PROXY_CA_DIR",
-                Box::leak(
-                    std::env::temp_dir()
-                        .join(format!("tachyon-testing-ca-{}", uuid::Uuid::new_v4()))
-                        .display()
-                        .to_string()
-                        .into_boxed_str(),
-                ),
-            ),
             ("WORKFLOW_STORE", "memory"),
         ])
-        .refresh_database()
+        .with_env("TACHYON_PROXY_CA_DIR", proxy_ca_dir)
 }

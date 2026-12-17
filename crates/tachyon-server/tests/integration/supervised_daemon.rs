@@ -229,6 +229,7 @@ struct DaemonHarness {
     driver: FakeContainerDriver,
     mock: MockGitHub,
     db_path: PathBuf,
+    proxy_ca_dir: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -237,13 +238,27 @@ impl DaemonHarness {
     async fn start(label: &str, slots: u32, shutdown_budget: Duration) -> Self {
         let mock = spawn_mock_github().await;
         let (db_url, db_path) = unique_sqlite_url(label);
+        let proxy_ca_dir =
+            std::env::temp_dir().join(format!("tachyon-{label}-proxy-ca-{}", uuid::Uuid::new_v4().simple()));
         let driver = FakeContainerDriver::new();
-        Self::boot_with(db_url, db_path, mock, driver, slots, shutdown_budget, true).await
+        Self::boot_with(
+            db_url,
+            db_path,
+            proxy_ca_dir,
+            mock,
+            driver,
+            slots,
+            shutdown_budget,
+            true,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn boot_with(
         db_url: String,
         db_path: PathBuf,
+        proxy_ca_dir: PathBuf,
         mock: MockGitHub,
         driver: FakeContainerDriver,
         slots: u32,
@@ -271,6 +286,7 @@ impl DaemonHarness {
             ("TACHYON_TAILSCALE_ALLOWED_LOGINS", "alice@example.com".to_owned()),
             ("TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED", encrypted_secret),
             ("TACHYON_GITHUB_API_BASE_URL", mock.base_url.clone()),
+            ("TACHYON_PROXY_CA_DIR", proxy_ca_dir.display().to_string()),
             (
                 "TACHYON_CORS_ALLOWED_ORIGINS",
                 "https://tachyon.tailnet.ts.net".to_owned(),
@@ -280,26 +296,7 @@ impl DaemonHarness {
         let application = if refresh_db {
             app::testing::configure().with_envs(envs).create()
         } else {
-            app::configure()
-                .for_testing(env!("CARGO_MANIFEST_DIR"))
-                .with_envs([
-                    ("APP_ENV", "testing".to_owned()),
-                    ("APP_DEBUG", "true".to_owned()),
-                    ("BCRYPT_ROUNDS", "4".to_owned()),
-                    ("BROADCAST_CONNECTION", "discard".to_owned()),
-                    ("CACHE_STORE", "memory".to_owned()),
-                    ("DB_CONNECTION", "sqlite".to_owned()),
-                    ("FEATURE_STORE", "memory".to_owned()),
-                    ("INERTIA_SSR", "false".to_owned()),
-                    ("MAIL_MAILER", "log".to_owned()),
-                    ("OTEL_SDK_DISABLED", "true".to_owned()),
-                    ("SEARCH_ENGINE", "database".to_owned()),
-                    ("SESSION_DRIVER", "memory".to_owned()),
-                    ("SMS_SENDER", "log".to_owned()),
-                    ("WORKFLOW_STORE", "memory".to_owned()),
-                ])
-                .with_envs(envs)
-                .create()
+            app::testing::configure_without_refresh().with_envs(envs).create()
         };
         application.boot().await.expect("daemon app boot");
 
@@ -377,6 +374,7 @@ impl DaemonHarness {
             driver,
             mock,
             db_path,
+            proxy_ca_dir,
             shutdown_tx: Some(shutdown_tx),
             handle: Some(handle),
         }
@@ -480,6 +478,7 @@ impl Drop for DaemonHarness {
         let _ = std::fs::remove_file(&self.db_path);
         let _ = std::fs::remove_file(format!("{}-wal", self.db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self.db_path.display()));
+        let _ = std::fs::remove_dir_all(&self.proxy_ca_dir);
     }
 }
 
@@ -841,6 +840,10 @@ async fn draining_state_refuses_new_admissions_and_cooperatively_cancels_in_flig
 #[tokio::test]
 async fn simulated_daemon_restart_recovers_full_state_and_runs_new_job() {
     let (db_url, db_path) = unique_sqlite_url("daemon-restart-full");
+    let proxy_ca_dir = std::env::temp_dir().join(format!(
+        "tachyon-daemon-restart-full-proxy-ca-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let shared_driver = FakeContainerDriver::new();
 
     // Phase 1: bootstrap DB, pair app, seed crash artifacts using a bare Application (simulating killed daemon).
@@ -853,19 +856,16 @@ async fn simulated_daemon_restart_recovers_full_state_and_runs_new_job() {
     let encrypter = Encrypter::new(raw_key, Cipher::Aes256Cbc).unwrap();
     let encrypted_secret = encrypter.encrypt_string(WEBHOOK_SECRET).unwrap();
 
-    let crash_app = app::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
+    let crash_app = app::testing::configure_without_refresh()
         .with_envs([
-            ("APP_ENV", "testing".to_owned()),
-            ("APP_DEBUG", "true".to_owned()),
             ("APP_KEY", app_key),
-            ("DB_CONNECTION", "sqlite".to_owned()),
             ("DATABASE_URL", db_url.clone()),
             ("QUEUE_CONNECTION", "database".to_owned()),
             ("TACHYON_LOCAL_NODE_KEY", "local".to_owned()),
             ("TACHYON_LOCAL_SLOTS", "1".to_owned()),
             ("TACHYON_GITHUB_WEBHOOK_SECRET_ENCRYPTED", encrypted_secret),
             ("TACHYON_GITHUB_API_BASE_URL", mock1.base_url.clone()),
+            ("TACHYON_PROXY_CA_DIR", proxy_ca_dir.display().to_string()),
         ])
         .create();
     {
@@ -929,6 +929,7 @@ async fn simulated_daemon_restart_recovers_full_state_and_runs_new_job() {
     let restarted = DaemonHarness::boot_with(
         db_url,
         db_path,
+        proxy_ca_dir,
         mock2,
         shared_driver.clone(),
         1,

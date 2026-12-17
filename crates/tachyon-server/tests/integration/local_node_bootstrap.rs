@@ -124,9 +124,12 @@ async fn server_boot_creates_missing_sqlite_parent_directory_for_rwc_url() {
     let db_path = base.join("missing").join("nested").join("tachyon.sqlite");
     let db_url = format!("sqlite://{}?mode=rwc&journal_mode=wal", db_path.display());
 
-    let app = app::configure()
+    let proxy_ca_dir = base.join("proxy-ca");
+
+    let app = app::testing::configure_without_refresh()
         .with_env("DB_CONNECTION", "sqlite")
         .with_env("DATABASE_URL", db_url)
+        .with_env("TACHYON_PROXY_CA_DIR", proxy_ca_dir.display().to_string())
         .create();
 
     app.boot()
