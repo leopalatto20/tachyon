@@ -527,9 +527,21 @@ async fn selective_splice_and_bumped_l7_hooks_passthrough_wiretap_and_local_resp
     assert_eq!(tapped.path, "/_apis/logs/steps/1");
     assert_eq!(tapped.direction, WiretapDirection::Request);
     assert_eq!(
-        tapped.chunk,
-        Bytes::from_static(b"2026-12-17T08:00:00Z Running cargo test...\n")
+        tapped.chunk(),
+        Some(&Bytes::from_static(b"2026-12-17T08:00:00Z Running cargo test...\n"))
     );
+    let eos = tokio::time::timeout(Duration::from_secs(2), tap_rx.recv())
+        .await
+        .expect("wiretap eos timeout")
+        .expect("wiretap eos event");
+    assert_eq!(eos.stream_id, tapped.stream_id);
+    assert!(matches!(
+        eos.kind,
+        app::services::proxy::WiretapKind::EndOfStream {
+            dropped_chunks: 0,
+            truncated: false
+        }
+    ));
 
     // 4. Bumped tunnel `RespondLocal` (local cache substitution):
     let (status, body) = send_https_over_connect(TunnelRequest {

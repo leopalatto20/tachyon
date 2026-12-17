@@ -27,8 +27,8 @@ use crate::services::proxy::ca::{HostAllowlist, ProxyCaService};
 use crate::services::proxy::egress::{EgressError, EgressPolicy, ValidatedTarget};
 use crate::services::proxy::headers::{extract_proxy_basic_token, strip_hop_by_hop_headers};
 use crate::services::proxy::hooks::{
-    InterceptContext, InterceptDisposition, ProxyBody, ProxyBodyError, ProxyHookChain, WiretapDirection, empty_body,
-    full_body, incoming_body,
+    InterceptContext, InterceptDisposition, ProxyBody, ProxyBodyError, ProxyHookChain, WiretapDirection,
+    WiretapStreamMeta, empty_body, full_body, incoming_body,
 };
 
 /// Shared runtime state for the Container Ingress forward HTTPS proxy.
@@ -594,6 +594,7 @@ async fn forward_streaming_upstream(
     host: String,
     upstream: Arc<UpstreamHttp1Pool>,
 ) -> Response<ProxyBody> {
+    let method = req.method().as_str().to_owned();
     let path = req
         .uri()
         .path_and_query()
@@ -601,14 +602,21 @@ async fn forward_streaming_upstream(
         .unwrap_or_else(|| "/".to_owned());
 
     let (parts, incoming) = req.into_parts();
+    let req_content_encoding = header_value_string(&parts.headers, &header::CONTENT_ENCODING);
+    let req_content_type = header_value_string(&parts.headers, &header::CONTENT_TYPE);
     let req_body: ProxyBody = match tap.as_ref().filter(|t| t.tap_request()) {
         Some(handle) => handle
             .wrap_body(
                 incoming.map_err(ProxyBodyError::Hyper),
-                job_id,
-                host.clone(),
-                path.clone(),
-                WiretapDirection::Request,
+                WiretapStreamMeta {
+                    job_id,
+                    host: host.clone(),
+                    method: method.clone(),
+                    path: path.clone(),
+                    direction: WiretapDirection::Request,
+                    content_encoding: req_content_encoding,
+                    content_type: req_content_type,
+                },
             )
             .boxed_unsync(),
         None => incoming_body(incoming),
@@ -625,21 +633,37 @@ async fn forward_streaming_upstream(
 
     let (mut resp_parts, resp_incoming) = upstream_resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
+    let resp_content_encoding = header_value_string(&resp_parts.headers, &header::CONTENT_ENCODING);
+    let resp_content_type = header_value_string(&resp_parts.headers, &header::CONTENT_TYPE);
 
     let resp_body: ProxyBody = match tap.as_ref().filter(|t| t.tap_response()) {
         Some(handle) => handle
             .wrap_body(
                 resp_incoming.map_err(ProxyBodyError::Hyper),
-                job_id,
-                host,
-                path,
-                WiretapDirection::Response,
+                WiretapStreamMeta {
+                    job_id,
+                    host,
+                    method,
+                    path,
+                    direction: WiretapDirection::Response,
+                    content_encoding: resp_content_encoding,
+                    content_type: resp_content_type,
+                },
             )
             .boxed_unsync(),
         None => incoming_body(resp_incoming),
     };
 
     Response::from_parts(resp_parts, resp_body)
+}
+
+fn header_value_string(headers: &http::HeaderMap, name: &header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn normalize_origin_uri(uri: &Uri) -> Uri {

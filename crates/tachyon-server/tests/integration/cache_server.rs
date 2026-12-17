@@ -984,7 +984,10 @@ async fn collision_capability_security_and_non_cache_passthrough_for_t11() {
 
     let tapped = tap_rx.recv().await.expect("downstream T-11 tap event");
     assert_eq!(tapped.direction, WiretapDirection::Request);
-    assert_eq!(tapped.chunk, Bytes::from_static(br#"{"name":"build-artifact"}"#));
+    assert_eq!(
+        tapped.chunk(),
+        Some(&Bytes::from_static(br#"{"name":"build-artifact"}"#))
+    );
 }
 
 #[tokio::test]
