@@ -205,3 +205,24 @@ fn production_code_never_manually_installs_rustls_crypto_provider() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn integration_tests_use_testing_configure_for_isolated_storage() {
+    let server_tests = workspace_root().join("crates/tachyon-server/tests");
+    let mut violations = Vec::new();
+    for path in collect_rs_files(&server_tests) {
+        let relative = rel_path(&path);
+        if relative == "crates/tachyon-server/tests/integration/architecture.rs" {
+            continue;
+        }
+        let contents = fs::read_to_string(&path).expect("read test source");
+        if contents.contains("app::configure(") {
+            violations.push(relative);
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Integration tests must use `app::testing::configure()` or `app::testing::configure_without_refresh()` so `TACHYON_PROXY_CA_DIR` and other test defaults never collide with local `storage/app/`:\n{}",
+        violations.join("\n")
+    );
+}
