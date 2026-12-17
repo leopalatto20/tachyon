@@ -1,0 +1,11 @@
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -6,7 +6,7 @@
+ 
+ jobs:
+   linux_safe:
+-    runs-on: ubuntu-latest # safe rewrite
++    runs-on: [self-hosted, tachyon] # safe rewrite
+     steps:
+       - run: echo safe
+ 

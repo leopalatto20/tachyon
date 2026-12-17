@@ -1,0 +1,30 @@
+name: Multi-Job Pipeline
+on: pull_request
+
+jobs:
+  already_migrated:
+    runs-on: [self-hosted, tachyon]
+    steps:
+      - run: echo already good
+
+  lint:
+    runs-on: ["self-hosted", "tachyon"] # pinned ubuntu
+    steps:
+      - run: cargo clippy
+
+  flow_array:
+    runs-on: [self-hosted, tachyon] # flow array comment
+    steps:
+      - run: cargo fmt --check
+
+  block_array:
+    runs-on: # block array header comment
+      - 'self-hosted'
+      - 'tachyon' # single-quoted item comment
+    steps:
+      - run: cargo test
+
+  call_reusable:
+    uses: acme/shared/.github/workflows/release.yml@main
+    with:
+      channel: stable

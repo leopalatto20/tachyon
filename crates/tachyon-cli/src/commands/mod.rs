@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod doctor;
 pub mod github;
 pub mod host;
 pub mod logs;

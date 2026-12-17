@@ -1,0 +1,14 @@
+name: Reusable Calls Only
+on: workflow_dispatch
+
+jobs:
+  deploy_staging:
+    uses: acme/infra/.github/workflows/deploy.yml@v2
+    with:
+      environment: staging
+
+  deploy_prod:
+    needs: deploy_staging
+    uses: acme/infra/.github/workflows/deploy.yml@v2
+    with:
+      environment: production

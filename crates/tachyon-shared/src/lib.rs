@@ -4,15 +4,21 @@
 //! no web framework, database, or async runtime dependencies.
 
 mod cache;
+pub mod doctor;
 mod error;
 mod github;
 mod health;
 mod host;
+mod labels;
 mod logs;
 mod repository;
 mod runs;
 
 pub use cache::{CachePruneRequest, CachePruneResponse, CacheStatsResponse};
+pub use doctor::{
+    DiagnosticCode, DiagnosticSeverity, DoctorReport, DoctorSummary, FileDiff, FixApplicability, LabelSource,
+    SourceSpan, SuggestedFix, TextEdit, WorkflowDiagnostic,
+};
 pub use error::{ApiErrorCode, ApiErrorResponse};
 pub use github::{
     GithubAppConfiguredVia, GithubAppManifest, GithubAppSetupRequest, GithubAppStatusResponse,
@@ -24,6 +30,7 @@ pub use host::{
     HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostSaturation, HostStatusResponse, HostUtilization,
     NodeStatus,
 };
+pub use labels::{canonical_label, labels_satisfied};
 pub use logs::{
     JobLogLine, JobLogStepSummary, JobLogStreamComplete, JobLogsResponse, LogPruneResponse, LogSource, StepLogStatus,
 };

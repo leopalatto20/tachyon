@@ -6,6 +6,7 @@ use serde::Serialize;
 use tachyon_shared::{AvailableRepositoryResponse, RegisterRepositoryRequest, RepositoryResponse};
 
 use crate::client::TachyonClient;
+use crate::commands::doctor::RepoDoctorArgs;
 use crate::error::CliError;
 use crate::output::{OutputStyle, Tone, write_json, write_table};
 
@@ -34,6 +35,8 @@ pub enum RepoCommand {
         /// Local repository ID or `owner/name`.
         target: String,
     },
+    /// Analyze and safely migrate `.github/workflows/*.y(a)ml` jobs to Tachyon runners.
+    Doctor(RepoDoctorArgs),
 }
 
 #[derive(Debug, Args)]
@@ -123,6 +126,9 @@ pub async fn run(
             let repo: RepositoryResponse = client.post_empty(&format!("/api/v1/repos/{id}/resume")).await?;
             render_repo_detail("Resumed", &repo, style, out)
         }
+        RepoCommand::Doctor(_) => Err(CliError::Usage(
+            "internal dispatch error: `repo doctor` must be handled via offline-capable entry point".to_owned(),
+        )),
     }
 }
 

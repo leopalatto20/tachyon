@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 reqwest.workspace = true
+saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tachyon-shared.workspace = true

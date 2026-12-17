@@ -1,0 +1,15 @@
+# Top-level workflow comment
+name: CI
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest # keep trailing comment
+    steps:
+      - uses: actions/checkout@v4
+      - name: Print fake runs-on inside script
+        run: |
+          echo "runs-on: ubuntu-latest"
+          cargo test
