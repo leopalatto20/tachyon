@@ -21,8 +21,9 @@ See the [root README](../../README.md) for the full project overview, architectu
 ## Running Locally
 
 ```bash
-# 1. Configure environment
+# 1. Configure environment and generate APP_KEY
 cp .env.example .env
+cargo run -p tachyon-server -- key:generate
 
 # 2. Apply SQLite (default) or Postgres migrations
 cargo run -p tachyon-server -- migrate
