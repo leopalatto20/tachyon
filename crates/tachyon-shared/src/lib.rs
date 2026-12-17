@@ -8,6 +8,7 @@ mod error;
 mod github;
 mod health;
 mod host;
+mod labels;
 mod logs;
 mod repository;
 mod runs;
@@ -24,6 +25,7 @@ pub use host::{
     HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostSaturation, HostStatusResponse, HostUtilization,
     NodeStatus,
 };
+pub use labels::{canonical_label, labels_satisfied};
 pub use logs::{
     JobLogLine, JobLogStepSummary, JobLogStreamComplete, JobLogsResponse, LogPruneResponse, LogSource, StepLogStatus,
 };

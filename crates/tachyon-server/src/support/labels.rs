@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+pub use tachyon_shared::{canonical_label, labels_satisfied};
 use thiserror::Error;
 
 pub const MAX_REPOSITORY_LABELS: usize = 32;
@@ -14,29 +15,6 @@ pub enum LabelError {
     TooLong,
     #[error("at most {MAX_REPOSITORY_LABELS} labels are allowed")]
     TooMany,
-}
-
-/// Canonical, case-insensitive form of a runner label (`X64` = `x86_64` = `amd64`, `ARM64` = `aarch64`).
-#[must_use]
-pub fn canonical_label(label: &str) -> String {
-    let lower = label.trim().to_lowercase();
-    match lower.as_str() {
-        "x86_64" | "amd64" => "x64".to_owned(),
-        "aarch64" => "arm64".to_owned(),
-        _ => lower,
-    }
-}
-
-/// Whether every requested job label is offered by the node or the repository (`job ⊆ node ∪ repo`).
-#[must_use]
-pub fn labels_satisfied(job_labels: &[String], node_labels: &[String], repo_labels: &[String]) -> bool {
-    let offered: HashSet<String> = node_labels
-        .iter()
-        .chain(repo_labels)
-        .map(|label| canonical_label(label))
-        .collect();
-
-    job_labels.iter().all(|label| offered.contains(&canonical_label(label)))
 }
 
 /// Validated, trimmed, case-insensitively deduplicated set of repository runner labels.
