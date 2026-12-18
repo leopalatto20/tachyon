@@ -1,3 +1,12 @@
+export interface RepoCacheStatsResponse {
+    repository_id: number;
+    repository: string;
+    committed_bytes: number;
+    committed_entries: number;
+    pending_entries: number;
+    total_hits: number;
+}
+
 export interface CacheStatsResponse {
     total_bytes: number;
     max_bytes: number;
@@ -8,6 +17,7 @@ export interface CacheStatsResponse {
     total_hits: number;
     oldest_entry_at?: string;
     newest_entry_at?: string;
+    by_repository?: RepoCacheStatsResponse[];
 }
 
 export interface CachePruneRequest {

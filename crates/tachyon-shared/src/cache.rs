@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+/// Per-repository `actions/cache` usage summary returned inside [`CacheStatsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoCacheStatsResponse {
+    pub repository_id: i64,
+    pub repository: String,
+    pub committed_bytes: u64,
+    pub committed_entries: u64,
+    pub pending_entries: u64,
+    pub total_hits: u64,
+}
+
 /// Control Plane response for `GET /api/v1/cache` summarizing NVMe cache utilization and entry counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStatsResponse {
@@ -14,6 +25,8 @@ pub struct CacheStatsResponse {
     pub oldest_entry_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub newest_entry_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_repository: Vec<RepoCacheStatsResponse>,
 }
 
 /// Optional Control Plane request payload for `POST /api/v1/cache/prune`.
@@ -53,6 +66,14 @@ mod tests {
             total_hits: 9,
             oldest_entry_at: Some("2026-12-17T00:00:00Z".to_owned()),
             newest_entry_at: Some("2026-12-17T01:00:00Z".to_owned()),
+            by_repository: vec![super::RepoCacheStatsResponse {
+                repository_id: 1,
+                repository: "acme/app".to_owned(),
+                committed_bytes: 1024,
+                committed_entries: 3,
+                pending_entries: 1,
+                total_hits: 9,
+            }],
         };
 
         let encoded = serde_json::to_string(&stats).expect("serialize stats");
