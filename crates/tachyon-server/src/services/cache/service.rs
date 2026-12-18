@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,13 +8,13 @@ use laravel::config::Config;
 use laravel::db;
 use laravel::model::{create, update};
 use laravel::time::Timestamp;
-use tachyon_shared::{CachePruneRequest, CachePruneResponse, CacheStatsResponse};
+use tachyon_shared::{CachePruneRequest, CachePruneResponse, CacheStatsResponse, RepoCacheStatsResponse};
 use thiserror::Error;
 use tokio::fs;
 
 use crate::config::cache::CacheConfig;
 use crate::config::surfaces::SurfacesConfig;
-use crate::models::{CacheCompression, CacheEntry, CacheEntryStatus, WorkflowJob};
+use crate::models::{CacheCompression, CacheEntry, CacheEntryStatus, Repository, WorkflowJob};
 use crate::services::DaemonRuntime;
 use crate::services::cache::capability::{BlobCapabilityError, BlobCapabilityScope, BlobCapabilitySigner};
 use crate::services::cache::hits::{CacheHitCoalescer, CacheLookupCounters};
@@ -541,6 +541,13 @@ impl CacheService {
 
         self.run_scoped(async || {
             let entries = CacheEntry::query().get().await?;
+            let repo_names: HashMap<i64, String> = Repository::query()
+                .get()
+                .await?
+                .into_iter()
+                .map(|repo| (repo.id, repo.full_name))
+                .collect();
+
             let mut total_bytes: u64 = 0;
             let mut pending_entries: u64 = 0;
             let mut committed_entries: u64 = 0;
@@ -548,14 +555,38 @@ impl CacheService {
             let mut total_hits: u64 = 0;
             let mut oldest: Option<Timestamp> = None;
             let mut newest: Option<Timestamp> = None;
+            let mut per_repo: HashMap<i64, RepoCacheStatsResponse> = HashMap::new();
 
             for entry in entries {
-                total_hits = total_hits.saturating_add(u64::try_from(entry.hit_count).unwrap_or(0));
+                let hits = u64::try_from(entry.hit_count).unwrap_or(0);
+                total_hits = total_hits.saturating_add(hits);
+
+                let repo_bucket = per_repo
+                    .entry(entry.repository_id)
+                    .or_insert_with(|| RepoCacheStatsResponse {
+                        repository_id: entry.repository_id,
+                        repository: repo_names
+                            .get(&entry.repository_id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("repo#{}", entry.repository_id)),
+                        committed_bytes: 0,
+                        committed_entries: 0,
+                        pending_entries: 0,
+                        total_hits: 0,
+                    });
+                repo_bucket.total_hits = repo_bucket.total_hits.saturating_add(hits);
+
                 match entry.status {
-                    CacheEntryStatus::Pending => pending_entries = pending_entries.saturating_add(1),
+                    CacheEntryStatus::Pending => {
+                        pending_entries = pending_entries.saturating_add(1);
+                        repo_bucket.pending_entries = repo_bucket.pending_entries.saturating_add(1);
+                    }
                     CacheEntryStatus::Committed => {
+                        let bytes = u64::try_from(entry.size_bytes).unwrap_or(0);
                         committed_entries = committed_entries.saturating_add(1);
-                        total_bytes = total_bytes.saturating_add(u64::try_from(entry.size_bytes).unwrap_or(0));
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        repo_bucket.committed_entries = repo_bucket.committed_entries.saturating_add(1);
+                        repo_bucket.committed_bytes = repo_bucket.committed_bytes.saturating_add(bytes);
                         oldest = Some(match oldest {
                             Some(current) if current <= entry.created_at => current,
                             _ => entry.created_at,
@@ -569,6 +600,16 @@ impl CacheService {
                 }
             }
 
+            let mut by_repository: Vec<RepoCacheStatsResponse> = per_repo
+                .into_values()
+                .filter(|bucket| bucket.committed_entries > 0 || bucket.pending_entries > 0 || bucket.total_hits > 0)
+                .collect();
+            by_repository.sort_by(|a, b| {
+                b.committed_bytes
+                    .cmp(&a.committed_bytes)
+                    .then_with(|| a.repository.cmp(&b.repository))
+            });
+
             Ok(CacheStatsResponse {
                 total_bytes,
                 max_bytes,
@@ -579,6 +620,7 @@ impl CacheService {
                 total_hits,
                 oldest_entry_at: oldest.map(|ts| ts.to_string()),
                 newest_entry_at: newest.map(|ts| ts.to_string()),
+                by_repository,
             })
         })
         .await

@@ -1248,6 +1248,7 @@ fn host_and_cache_commands_render_human_and_json() {
         total_hits: 5,
         oldest_entry_at: Some("2026-12-17T00:00:00Z".to_owned()),
         newest_entry_at: Some("2026-12-17T01:00:00Z".to_owned()),
+        by_repository: Vec::new(),
     };
     let cache_prune = CachePruneResponse {
         expired_pending_entries: 0,

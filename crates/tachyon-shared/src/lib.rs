@@ -14,7 +14,7 @@ mod logs;
 mod repository;
 mod runs;
 
-pub use cache::{CachePruneRequest, CachePruneResponse, CacheStatsResponse};
+pub use cache::{CachePruneRequest, CachePruneResponse, CacheStatsResponse, RepoCacheStatsResponse};
 pub use doctor::{
     DiagnosticCode, DiagnosticSeverity, DoctorReport, DoctorSummary, FileDiff, FixApplicability, LabelSource,
     SourceSpan, SuggestedFix, TextEdit, WorkflowDiagnostic,
