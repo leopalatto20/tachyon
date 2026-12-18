@@ -27,8 +27,8 @@ pub use github::{
 };
 pub use health::{HealthResponse, HealthStatus};
 pub use host::{
-    HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostSaturation, HostStatusResponse, HostUtilization,
-    NodeStatus,
+    HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostRunnerSlot, HostSaturation, HostStatusResponse,
+    HostUtilization, NodeStatus, RunnerSlotState,
 };
 pub use labels::{canonical_label, labels_satisfied};
 pub use logs::{

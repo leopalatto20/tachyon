@@ -1226,6 +1226,7 @@ fn host_and_cache_commands_render_human_and_json() {
             misses: 1,
             hit_ratio: Some(0.75),
         },
+        slots: Vec::new(),
     };
     let drain = HostAdmissionResponse {
         node_id: 1,
