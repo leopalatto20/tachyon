@@ -14,6 +14,7 @@ export type {
     HostAdmissionResponse,
     HostCacheRatio,
     HostNodeResponse,
+    HostRunnerSlot,
     HostSaturation,
     HostStatusResponse,
     HostUtilization,

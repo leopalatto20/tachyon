@@ -1,19 +1,22 @@
 //! USE-style host telemetry, capability advertisement, and operational cordon/drain.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use laravel::db;
 use laravel::model::update;
 use serde::Serialize;
 use tachyon_shared::{
-    HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostSaturation, HostStatusResponse, HostUtilization,
-    NodeStatus,
+    HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostRunnerSlot, HostSaturation, HostStatusResponse,
+    HostUtilization, NodeStatus, RunnerSlotState,
 };
 
 use super::ControlPlaneError;
 use super::runs::format_ts;
 use crate::config::runner::RunnerConfig;
-use crate::models::{RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus, WorkflowJob, WorkflowJobStatus};
+use crate::models::{
+    Repository, RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus, WorkflowJob, WorkflowJobStatus,
+};
 use crate::services::cache::CacheLookupCounters;
 use crate::services::host_telemetry::percent;
 use crate::services::{HostTelemetry, SlotReleaseNotifier};
@@ -109,10 +112,12 @@ pub async fn host_status(
     lookups: &CacheLookupCounters,
 ) -> Result<HostStatusResponse, ControlPlaneError> {
     let node = require_local_node().await?;
-    let slots = RunnerSlot::query()
+    let mut slots = RunnerSlot::query()
         .filter(RunnerSlot::runner_node_id.eq(node.id))
+        .order_by(RunnerSlot::slot_index.asc())
         .get()
         .await?;
+    slots.sort_by_key(|slot| slot.slot_index);
     let slots_total = u64::try_from(slots.len()).unwrap_or(u64::MAX);
     let slots_busy = u64::try_from(
         slots
@@ -121,6 +126,7 @@ pub async fn host_status(
             .count(),
     )
     .unwrap_or(u64::MAX);
+    let slot_snapshots = build_slot_snapshots(&slots).await?;
     let saturation = HostSaturation {
         queued_jobs: WorkflowJob::query()
             .filter(WorkflowJob::status.eq(WorkflowJobStatus::Queued))
@@ -156,6 +162,7 @@ pub async fn host_status(
             misses,
             hit_ratio: (lookups_total > 0).then(|| percent(hits, lookups_total) / 100.0),
         },
+        slots: slot_snapshots,
     })
 }
 
@@ -232,4 +239,68 @@ fn node_response(node: RunnerNode) -> HostNodeResponse {
         labels: node.labels_json.0,
         last_heartbeat_at: format_ts(node.last_heartbeat_at),
     }
+}
+
+async fn build_slot_snapshots(slots: &[RunnerSlot]) -> laravel::Result<Vec<HostRunnerSlot>> {
+    let active_jobs = WorkflowJob::query()
+        .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
+        .order_by(WorkflowJob::id.desc())
+        .get()
+        .await?;
+
+    let mut job_by_slot: HashMap<i64, WorkflowJob> = HashMap::new();
+    for job in active_jobs {
+        if let Some(slot_id) = job.runner_slot_id {
+            job_by_slot.entry(slot_id).or_insert(job);
+        }
+    }
+
+    let repo_ids: Vec<i64> = job_by_slot.values().map(|job| job.repository_id).collect();
+    let repo_names: HashMap<i64, String> = if repo_ids.is_empty() {
+        HashMap::new()
+    } else {
+        Repository::query()
+            .filter(Repository::id.is_in(repo_ids))
+            .get()
+            .await?
+            .into_iter()
+            .map(|repo| (repo.id, repo.full_name))
+            .collect()
+    };
+
+    Ok(slots
+        .iter()
+        .map(|slot| {
+            let active_job = job_by_slot.get(&slot.id);
+            let state = match slot.status {
+                RunnerSlotStatus::Idle | RunnerSlotStatus::Offline => RunnerSlotState::Idle,
+                RunnerSlotStatus::Draining => RunnerSlotState::Cleaning,
+                RunnerSlotStatus::Busy => match active_job {
+                    Some(job) if job.status == WorkflowJobStatus::InProgress && job.started_at.is_some() => {
+                        RunnerSlotState::Running
+                    }
+                    Some(_) => RunnerSlotState::Provisioning,
+                    None => RunnerSlotState::Cleaning,
+                },
+            };
+
+            HostRunnerSlot {
+                id: slot.id,
+                slot_index: slot.slot_index,
+                name: slot.name.clone(),
+                state,
+                job_id: active_job.map(|job| job.id),
+                run_id: active_job.map(|job| job.github_run_id),
+                repository: active_job.and_then(|job| repo_names.get(&job.repository_id).cloned()),
+                job_name: active_job.map(|job| job.job_name.clone()),
+                started_at: active_job
+                    .and_then(|job| format_ts(job.started_at.or(job.queued_at)))
+                    .or_else(|| {
+                        (state != RunnerSlotState::Idle)
+                            .then(|| format_ts(slot.last_active_at))
+                            .flatten()
+                    }),
+            }
+        })
+        .collect())
 }

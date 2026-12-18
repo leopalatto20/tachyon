@@ -9,6 +9,35 @@ pub enum NodeStatus {
     Offline,
 }
 
+/// Visual occupancy state of a runner slot on the live telemetry strip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerSlotState {
+    Idle,
+    Provisioning,
+    Running,
+    Cleaning,
+}
+
+/// Live occupancy snapshot of a single runner slot on the local node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostRunnerSlot {
+    pub id: i64,
+    pub slot_index: i32,
+    pub name: String,
+    pub state: RunnerSlotState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
 /// Identity and capability advertisement of the local runner node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostNodeResponse {
@@ -67,6 +96,8 @@ pub struct HostStatusResponse {
     pub utilization: HostUtilization,
     pub saturation: HostSaturation,
     pub cache: HostCacheRatio,
+    #[serde(default)]
+    pub slots: Vec<HostRunnerSlot>,
 }
 
 /// Response of `POST /api/v1/host/drain` and `POST /api/v1/host/resume`.
@@ -120,10 +151,36 @@ mod tests {
                 misses: 1,
                 hit_ratio: Some(0.75),
             },
+            slots: vec![
+                HostRunnerSlot {
+                    id: 10,
+                    slot_index: 0,
+                    name: "slot-0".to_owned(),
+                    state: RunnerSlotState::Running,
+                    job_id: Some(42),
+                    run_id: Some(9001),
+                    repository: Some("acme/api".to_owned()),
+                    job_name: Some("test".to_owned()),
+                    started_at: Some("2026-12-18T00:00:00Z".to_owned()),
+                },
+                HostRunnerSlot {
+                    id: 11,
+                    slot_index: 1,
+                    name: "slot-1".to_owned(),
+                    state: RunnerSlotState::Idle,
+                    job_id: None,
+                    run_id: None,
+                    repository: None,
+                    job_name: None,
+                    started_at: None,
+                },
+            ],
         };
 
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["node"]["status"], "draining");
+        assert_eq!(json["slots"][0]["state"], "running");
+        assert_eq!(json["slots"][1]["state"], "idle");
         let decoded: HostStatusResponse = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, status);
     }

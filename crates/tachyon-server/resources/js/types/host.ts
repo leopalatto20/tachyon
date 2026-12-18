@@ -2,6 +2,18 @@ export type NodeStatus = 'online' | 'draining' | 'offline';
 
 export type RunnerSlotState = 'running' | 'provisioning' | 'cleaning' | 'idle';
 
+export interface HostRunnerSlot {
+    id: number;
+    slot_index: number;
+    name: string;
+    state: RunnerSlotState;
+    job_id?: number;
+    run_id?: number;
+    repository?: string;
+    job_name?: string;
+    started_at?: string;
+}
+
 export interface HostNodeResponse {
     id: number;
     node_key: string;
@@ -46,6 +58,7 @@ export interface HostStatusResponse {
     utilization: HostUtilization;
     saturation: HostSaturation;
     cache: HostCacheRatio;
+    slots?: HostRunnerSlot[];
 }
 
 export interface HostAdmissionResponse {

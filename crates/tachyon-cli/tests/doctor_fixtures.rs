@@ -131,6 +131,7 @@ fn spawn_host_status_server(node_os: &str, node_labels: Vec<String>) -> (String,
             misses: 0,
             hit_ratio: None,
         },
+        slots: Vec::new(),
     };
     let body = serde_json::to_vec(&status).expect("serialize host status");
 

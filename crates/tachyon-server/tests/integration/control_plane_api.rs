@@ -776,6 +776,23 @@ async fn host_status_reports_utilization_saturation_labels_and_cache_ratio() {
     assert_eq!(status.cache.hits, 3);
     assert_eq!(status.cache.misses, 1);
     assert_eq!(status.cache.hit_ratio, Some(0.75));
+    assert_eq!(status.slots.len(), usize::try_from(node.max_slots).unwrap());
+    assert_eq!(
+        status
+            .slots
+            .iter()
+            .filter(|s| s.state != tachyon_shared::RunnerSlotState::Idle)
+            .count(),
+        1
+    );
+    assert_eq!(
+        status
+            .slots
+            .iter()
+            .filter(|s| s.state == tachyon_shared::RunnerSlotState::Idle)
+            .count(),
+        status.slots.len() - 1
+    );
 
     harness.finish().await;
 }
