@@ -1,5 +1,5 @@
 export type { ApiErrorCode, ApiErrorResponse, HealthResponse, HealthStatus, SemanticTone } from './api';
-export type { CachePruneRequest, CachePruneResponse, CacheStatsResponse } from './cache';
+export type { CachePruneRequest, CachePruneResponse, CacheStatsResponse, RepoCacheStatsResponse } from './cache';
 export type {
     GithubAppConfiguredVia,
     GithubAppManifest,

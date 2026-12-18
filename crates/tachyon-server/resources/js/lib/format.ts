@@ -71,3 +71,60 @@ export function formatPercent(value: number | null | undefined): string {
     const clamped = Math.max(0, Math.min(100, value));
     return `${Math.round(clamped)}%`;
 }
+
+export function computeDurationMs(startedAt: string | undefined, completedAt: string | undefined): number | null {
+    if (!startedAt || !completedAt) {
+        return null;
+    }
+    const startMs = Date.parse(startedAt);
+    const endMs = Date.parse(completedAt);
+    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) {
+        return null;
+    }
+    return endMs - startMs;
+}
+
+export function computePercentile(values: number[], percentile: number): number | null {
+    const valid = values.filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
+    if (valid.length === 0) {
+        return null;
+    }
+    const clamped = Math.max(0, Math.min(1, percentile));
+    const index = Math.min(valid.length - 1, Math.max(0, Math.ceil(clamped * valid.length) - 1));
+    return valid[index] ?? null;
+}
+
+export function formatRelativeTime(iso: string | undefined, nowMs: number = Date.now()): string {
+    if (!iso) {
+        return '—';
+    }
+    const parsed = Date.parse(iso);
+    if (Number.isNaN(parsed)) {
+        return '—';
+    }
+    const diffSeconds = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+    if (diffSeconds < 10) return 'just now';
+    if (diffSeconds < 60) return `${diffSeconds}s ago`;
+    const minutes = Math.floor(diffSeconds / 60);
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    const days = Math.floor(hours / 24);
+    return `${days}d ago`;
+}
+
+export function formatShortTimestamp(iso: string | undefined): string {
+    if (!iso) {
+        return '—';
+    }
+    const parsed = Date.parse(iso);
+    if (Number.isNaN(parsed)) {
+        return '—';
+    }
+    const d = new Date(parsed);
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    return `${month}-${day} ${hh}:${mm}Z`;
+}
