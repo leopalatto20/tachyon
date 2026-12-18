@@ -62,12 +62,12 @@ impl RunnerNodeFactory {
             node_key: key.clone(),
             name: key.clone(),
             hostname: format!("{key}.local"),
-            os: std::env::consts::OS.to_string(),
+            os: "linux".to_string(),
             arch: std::env::consts::ARCH.to_string(),
             cpu_cores: 4,
             total_memory_bytes: 8 * 1024 * 1024 * 1024_i64,
             max_slots: 2,
-            labels_json: Json(vec!["self-hosted".to_string(), std::env::consts::OS.to_string()]),
+            labels_json: Json(vec!["self-hosted".to_string(), "linux".to_string()]),
             last_heartbeat_at: Some(laravel::now()),
         })
     }

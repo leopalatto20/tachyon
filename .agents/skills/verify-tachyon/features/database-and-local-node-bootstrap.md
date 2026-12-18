@@ -6,7 +6,7 @@ Starting Tachyon from an empty SQLite database runs forward-only migrations in W
 
 - `db-fresh-migrate` creates all core runner tables (`github_installations`, `repositories`, `runner_nodes`, `runner_slots`, `workflow_jobs`, `job_events`, `cache_entries`) from an empty SQLite file.
 - `db-wal-mode` opens the SQLite database in `wal` journal mode.
-- `db-local-node` upserts a single `is_local = 1` row in `runner_nodes` with `status = 'online'`, detected OS/arch/CPU/memory, and `max_slots = TACHYON_LOCAL_SLOTS`.
+- `db-local-node` upserts a single `is_local = 1` row in `runner_nodes` with `status = 'online'`, `os = 'linux'` (Docker container execution OS), detected arch/CPU/memory, canonical runner labels (`["self-hosted","tachyon","linux","<arch>"]`), and `max_slots = TACHYON_LOCAL_SLOTS`.
 - `db-slot-reconcile` creates `0..TACHYON_LOCAL_SLOTS` `idle` rows in `runner_slots` named `<node_key>-slot-<index>`.
 
 ## How to get to it (user POV)
