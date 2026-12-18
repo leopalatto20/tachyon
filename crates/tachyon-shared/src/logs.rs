@@ -23,9 +23,9 @@ pub enum StepLogStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JobLogLine {
     pub seq: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_number: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_name: Option<String>,
     pub source: LogSource,
     pub timestamp: String,
@@ -58,7 +58,7 @@ pub struct JobLogsResponse {
 pub struct JobLogStreamComplete {
     pub job_id: i64,
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
     pub last_seq: u64,
 }

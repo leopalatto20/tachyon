@@ -282,6 +282,7 @@ impl GitHubCredentialBroker {
 
     /// Current installations of the paired App, revalidating the last snapshot with `If-None-Match`.
     pub async fn current_installations(&self) -> Result<Vec<GitHubInstallationSummary>, GitHubError> {
+        let generation_before = self.cache_generation.load(Ordering::Acquire);
         let cached_etag = self
             .listings
             .lock()
@@ -293,7 +294,9 @@ impl GitHubCredentialBroker {
         match self.list_installations(cached_etag.as_deref()).await? {
             ConditionalResponse::Modified { data, etag } => {
                 let mut listings = self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                listings.installations = etag.map(|etag| (etag, data.clone()));
+                if self.cache_generation.load(Ordering::Acquire) == generation_before {
+                    listings.installations = etag.map(|etag| (etag, data.clone()));
+                }
                 Ok(data)
             }
             ConditionalResponse::NotModified => {
@@ -324,6 +327,7 @@ impl GitHubCredentialBroker {
         &self,
         installation_id: GitHubInstallationId,
     ) -> Result<Vec<GitHubRepositorySummary>, GitHubError> {
+        let generation_before = self.cache_generation.load(Ordering::Acquire);
         let cached_etag = self
             .listings
             .lock()
@@ -338,12 +342,14 @@ impl GitHubCredentialBroker {
         {
             ConditionalResponse::Modified { data, etag } => {
                 let mut listings = self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match etag {
-                    Some(etag) => {
-                        listings.repositories.insert(installation_id, (etag, data.clone()));
-                    }
-                    None => {
-                        listings.repositories.remove(&installation_id);
+                if self.cache_generation.load(Ordering::Acquire) == generation_before {
+                    match etag {
+                        Some(etag) => {
+                            listings.repositories.insert(installation_id, (etag, data.clone()));
+                        }
+                        None => {
+                            listings.repositories.remove(&installation_id);
+                        }
                     }
                 }
                 Ok(data)
@@ -545,6 +551,10 @@ impl GitHubCredentialBroker {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if self.cache_generation.load(Ordering::Acquire) == generation_before {
+                        if cache.len() >= 64 {
+                            let now_secs = laravel::now().timestamp().as_second();
+                            cache.retain(|_, entry| entry.expires_at.as_second() > now_secs);
+                        }
                         cache.insert(key.clone(), cached.clone());
                     }
                 }
@@ -631,39 +641,43 @@ pub async fn load_singleton_github_app() -> Result<Option<GithubApp>, GitHubErro
 }
 
 async fn mark_installation_suspended(github_installation_id: GitHubInstallationId) -> Result<(), GitHubError> {
-    let installation = GithubInstallation::query()
-        .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
-        .first()
-        .await
-        .map_err(|err| GitHubError::Database(err.to_string()))?;
+    write_transaction(async move |_| {
+        let installation = GithubInstallation::query()
+            .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
+            .first()
+            .await?;
 
-    if let Some(mut record) = installation {
-        update!(record {
-            suspended_at: Some(laravel::now().timestamp()),
-        })
-        .await
-        .map_err(|err| GitHubError::Database(err.to_string()))?;
-    }
+        if let Some(mut record) = installation {
+            update!(record {
+                suspended_at: Some(laravel::now().timestamp()),
+            })
+            .await?;
+        }
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|err| GitHubError::Database(err.to_string()))
 }
 
 async fn clear_installation_suspended_if_set(github_installation_id: GitHubInstallationId) -> Result<(), GitHubError> {
-    let installation = GithubInstallation::query()
-        .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
-        .first()
-        .await
-        .map_err(|err| GitHubError::Database(err.to_string()))?;
+    write_transaction(async move |_| {
+        let installation = GithubInstallation::query()
+            .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
+            .first()
+            .await?;
 
-    if let Some(mut record) = installation
-        && record.suspended_at.is_some()
-    {
-        update!(record {
-            suspended_at: None::<Timestamp>,
-        })
-        .await
-        .map_err(|err| GitHubError::Database(err.to_string()))?;
-    }
+        if let Some(mut record) = installation
+            && record.suspended_at.is_some()
+        {
+            update!(record {
+                suspended_at: None::<Timestamp>,
+            })
+            .await?;
+        }
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|err| GitHubError::Database(err.to_string()))
 }

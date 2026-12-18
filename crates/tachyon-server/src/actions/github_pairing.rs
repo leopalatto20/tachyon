@@ -177,7 +177,7 @@ pub async fn start_manifest_flow(
         default_permissions,
         // GitHub automatically delivers `installation` and `installation_repositories`
         // to every GitHub App and rejects manifests that list them in `default_events`.
-        default_events: vec!["workflow_job".to_owned(), "workflow_run".to_owned()],
+        default_events: vec!["workflow_job".to_owned()],
     };
 
     let web_base = config.normalized_web_base_url();

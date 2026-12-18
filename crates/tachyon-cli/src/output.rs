@@ -30,15 +30,6 @@ impl OutputStyle {
     }
 
     #[must_use]
-    pub fn dim(&self, text: &str) -> String {
-        if self.color {
-            format!("\x1b[2m{text}\x1b[0m")
-        } else {
-            text.to_owned()
-        }
-    }
-
-    #[must_use]
     pub fn tone(&self, text: &str, tone: Tone) -> String {
         if !self.color {
             return text.to_owned();
@@ -98,7 +89,8 @@ pub fn write_table(
         if idx + 1 == headers.len() {
             header_line.push_str(header);
         } else {
-            header_line.push_str(&format!("{header:<width$}"));
+            use std::fmt::Write as _;
+            let _ = write!(header_line, "{header:<width$}");
         }
     }
     writeln!(out, "{}", style.bold(&header_line))?;
@@ -113,7 +105,8 @@ pub fn write_table(
             if idx + 1 == row.len() {
                 line.push_str(cell);
             } else {
-                line.push_str(&format!("{cell:<width$}"));
+                use std::fmt::Write as _;
+                let _ = write!(line, "{cell:<width$}");
             }
         }
         writeln!(out, "{line}")?;

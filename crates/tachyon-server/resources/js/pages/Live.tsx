@@ -126,13 +126,19 @@ export default function Live() {
 
     useEffect(() => {
         const intervalMs = hasActiveWork ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS;
+        let pollController: AbortController | null = null;
         const timer = window.setInterval(() => {
             if (typeof document !== 'undefined' && document.hidden) {
                 return;
             }
-            void loadBoard();
+            pollController?.abort();
+            pollController = new AbortController();
+            void loadBoard(pollController.signal);
         }, intervalMs);
-        return () => window.clearInterval(timer);
+        return () => {
+            window.clearInterval(timer);
+            pollController?.abort();
+        };
     }, [hasActiveWork, loadBoard]);
 
     useEffect(() => {
@@ -305,7 +311,7 @@ export default function Live() {
     return (
         <>
             <Head title="Live — Tachyon" />
-            <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex h-[calc(100dvh-44px)] min-h-0 flex-col overflow-hidden">
                 <HostTelemetryStrip
                     hostStatus={hostStatus}
                     fallbackNodeStatus={nodeStatus.status}
@@ -319,7 +325,7 @@ export default function Live() {
 
                 {isWide ? (
                     <div className="min-h-0 flex-1 overflow-hidden">
-                        <Resizable orientation="horizontal" className="h-[calc(100vh-44px-92px)] min-h-[420px]">
+                        <Resizable orientation="horizontal">
                             <ResizablePanel defaultSize={44} minSize={28}>
                                 {boardNode}
                             </ResizablePanel>
@@ -339,7 +345,7 @@ export default function Live() {
                         </Resizable>
                     </div>
                 ) : (
-                    <div className="min-h-0 flex-1">
+                    <div className="min-h-0 flex-1 overflow-hidden">
                         {boardNode}
                         <Drawer side="right" open={drawerOpen} onOpenChange={setDrawerOpen}>
                             <DrawerBackdrop />

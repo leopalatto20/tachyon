@@ -465,6 +465,54 @@ async fn poll_fail_fast_short_circuits_and_done_reports_terminal_runs() {
 }
 
 #[tokio::test]
+async fn poll_ignores_superseded_failed_runs_on_same_sha() {
+    let harness = Harness::start("poll-superseded-sha").await;
+    let shared_sha = "cccccccccccccccccccccccccccccccccccccccc";
+
+    // Older failed and cancelled runs on the same SHA and workflow.
+    harness
+        .job(
+            JobSpec::new(7101, "test")
+                .sha(shared_sha)
+                .concluded(WorkflowJobConclusion::Cancelled),
+        )
+        .await;
+    harness
+        .job(
+            JobSpec::new(7102, "test")
+                .sha(shared_sha)
+                .concluded(WorkflowJobConclusion::Failure),
+        )
+        .await;
+    // Newest run on the same SHA passed.
+    let newest = harness
+        .job(
+            JobSpec::new(7103, "test")
+                .sha(shared_sha)
+                .concluded(WorkflowJobConclusion::Success),
+        )
+        .await;
+    harness
+        .commit_event(newest.id, PendingJobEvent::job_completed(&newest, None))
+        .await;
+
+    let response: PollResponse = harness
+        .get(&format!("/api/v1/poll?repo={REPO}&sha={shared_sha}&wait=1"))
+        .await;
+    assert!(response.done, "expected done=true, got {response:?}");
+    assert!(!response.failed, "older failed runs must not poison newer green run");
+    assert_eq!(response.outcome(), PollOutcome::Succeeded);
+    assert_eq!(response.outcome().exit_code(), Some(0));
+    assert_eq!(response.summary.runs.len(), 1);
+    assert_eq!(response.summary.runs[0].run_id, 7103);
+    assert_eq!(response.summary.jobs.total, 1);
+    assert_eq!(response.summary.jobs.succeeded, 1);
+    assert_eq!(response.summary.jobs.failed, 0);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn runs_list_is_keyset_paginated_and_stable_under_inserts() {
     let harness = Harness::start("runs-keyset").await;
     for run_id in 8001..=8005 {

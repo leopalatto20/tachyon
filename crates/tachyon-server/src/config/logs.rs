@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use laravel::config::Section;
 
-use crate::support::trim_non_empty;
+use crate::config::resolve_absolute_path;
 
 /// Default directory (relative to `app.base_path`) for per-job append-only NVMe logs and sidecar indexes.
 pub const DEFAULT_LOGS_DIR: &str = "storage/app/logs";
@@ -38,11 +38,10 @@ pub struct LogsConfig {
 }
 
 impl LogsConfig {
-    /// Resolve the NVMe logs directory relative to `base_path` when configured as a relative path.
+    /// Resolve the NVMe logs directory to an absolute path relative to `base_path` when configured as relative.
     #[must_use]
     pub fn logs_dir_path(&self, base_path: &Path) -> PathBuf {
-        let raw = PathBuf::from(trim_non_empty(Some(self.logs_dir.as_str())).unwrap_or(DEFAULT_LOGS_DIR));
-        if raw.is_absolute() { raw } else { base_path.join(raw) }
+        resolve_absolute_path(Some(self.logs_dir.as_str()), DEFAULT_LOGS_DIR, base_path)
     }
 
     /// Per-job byte cap (always at least 4 KiB so truncation markers and minimal diagnostics fit).

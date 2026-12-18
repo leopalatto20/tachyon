@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use laravel::db;
 use laravel::model::update;
 use serde::Serialize;
 use tachyon_shared::{
@@ -54,19 +53,11 @@ impl SharedNodeStatus {
 
 /// Inspect the local runner node for Inertia shared props without failing when unbootstrapped or offline.
 pub async fn shared_node_status() -> SharedNodeStatus {
-    let Ok(connection) = db::default_connection() else {
-        return SharedNodeStatus::offline();
-    };
-    let has_nodes_table = connection.schema().has_table("runner_nodes").await.unwrap_or(false);
-    if !has_nodes_table {
-        return SharedNodeStatus::offline();
-    }
-
     let node = match local_node().await {
         Ok(Some(node)) => node,
         Ok(None) => return SharedNodeStatus::offline(),
         Err(error) => {
-            tracing::warn!(error = %error, "failed to query local runner node for Inertia shared props");
+            tracing::debug!(error = %error, "failed to query local runner node for Inertia shared props");
             return SharedNodeStatus::offline();
         }
     };
@@ -112,12 +103,11 @@ pub async fn host_status(
     lookups: &CacheLookupCounters,
 ) -> Result<HostStatusResponse, ControlPlaneError> {
     let node = require_local_node().await?;
-    let mut slots = RunnerSlot::query()
+    let slots = RunnerSlot::query()
         .filter(RunnerSlot::runner_node_id.eq(node.id))
         .order_by(RunnerSlot::slot_index.asc())
         .get()
         .await?;
-    slots.sort_by_key(|slot| slot.slot_index);
     let slots_total = u64::try_from(slots.len()).unwrap_or(u64::MAX);
     let slots_busy = u64::try_from(
         slots
@@ -126,17 +116,7 @@ pub async fn host_status(
             .count(),
     )
     .unwrap_or(u64::MAX);
-    let slot_snapshots = build_slot_snapshots(&slots).await?;
-    let saturation = HostSaturation {
-        queued_jobs: WorkflowJob::query()
-            .filter(WorkflowJob::status.eq(WorkflowJobStatus::Queued))
-            .count()
-            .await?,
-        in_progress_jobs: WorkflowJob::query()
-            .filter(WorkflowJob::status.eq(WorkflowJobStatus::InProgress))
-            .count()
-            .await?,
-    };
+    let (slot_snapshots, saturation) = build_slot_snapshots(&slots).await?;
 
     let sample = telemetry.sample(cache_dir).await;
     let (hits, misses) = (lookups.hits(), lookups.misses());
@@ -241,21 +221,30 @@ fn node_response(node: RunnerNode) -> HostNodeResponse {
     }
 }
 
-async fn build_slot_snapshots(slots: &[RunnerSlot]) -> laravel::Result<Vec<HostRunnerSlot>> {
+async fn build_slot_snapshots(slots: &[RunnerSlot]) -> laravel::Result<(Vec<HostRunnerSlot>, HostSaturation)> {
     let active_jobs = WorkflowJob::query()
         .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
         .order_by(WorkflowJob::id.desc())
         .get()
         .await?;
 
+    let mut queued_jobs = 0_u64;
+    let mut in_progress_jobs = 0_u64;
     let mut job_by_slot: HashMap<i64, WorkflowJob> = HashMap::new();
     for job in active_jobs {
+        match job.status {
+            WorkflowJobStatus::Queued => queued_jobs += 1,
+            WorkflowJobStatus::InProgress => in_progress_jobs += 1,
+            _ => {}
+        }
         if let Some(slot_id) = job.runner_slot_id {
             job_by_slot.entry(slot_id).or_insert(job);
         }
     }
 
-    let repo_ids: Vec<i64> = job_by_slot.values().map(|job| job.repository_id).collect();
+    let mut repo_ids: Vec<i64> = job_by_slot.values().map(|job| job.repository_id).collect();
+    repo_ids.sort_unstable();
+    repo_ids.dedup();
     let repo_names: HashMap<i64, String> = if repo_ids.is_empty() {
         HashMap::new()
     } else {
@@ -268,7 +257,7 @@ async fn build_slot_snapshots(slots: &[RunnerSlot]) -> laravel::Result<Vec<HostR
             .collect()
     };
 
-    Ok(slots
+    let snapshots = slots
         .iter()
         .map(|slot| {
             let active_job = job_by_slot.get(&slot.id);
@@ -302,5 +291,13 @@ async fn build_slot_snapshots(slots: &[RunnerSlot]) -> laravel::Result<Vec<HostR
                     }),
             }
         })
-        .collect())
+        .collect();
+
+    Ok((
+        snapshots,
+        HostSaturation {
+            queued_jobs,
+            in_progress_jobs,
+        },
+    ))
 }

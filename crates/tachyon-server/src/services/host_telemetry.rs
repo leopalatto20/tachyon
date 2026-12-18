@@ -44,7 +44,10 @@ impl HostTelemetry {
         let (memory_used_bytes, memory_total_bytes, cpu_percent) = sampler.refresh().await;
         drop(sampler);
 
-        let (disk_used_bytes, disk_total_bytes) = filesystem_usage(disk_path);
+        let disk_path = disk_path.to_path_buf();
+        let (disk_used_bytes, disk_total_bytes) = tokio::task::spawn_blocking(move || filesystem_usage(&disk_path))
+            .await
+            .unwrap_or((0, 0));
         HostSample {
             cpu_percent,
             memory_used_bytes,

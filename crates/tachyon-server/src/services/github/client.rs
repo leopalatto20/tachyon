@@ -605,8 +605,16 @@ impl GitHubClient {
 pub fn parse_next_link(header: &str) -> Option<String> {
     for part in header.split(',') {
         let mut segments = part.split(';');
-        let raw_url = segments.next()?.trim();
-        let url = raw_url.strip_prefix('<')?.strip_suffix('>')?.trim();
+        let Some(raw_url) = segments.next().map(str::trim) else {
+            continue;
+        };
+        let Some(url) = raw_url
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .map(str::trim)
+        else {
+            continue;
+        };
         if url.is_empty() {
             continue;
         }
@@ -662,7 +670,16 @@ fn extract_rate_limit_delay(status: StatusCode, headers: &HeaderMap) -> Option<D
 }
 
 fn encode_segment(segment: &str) -> String {
-    url::form_urlencoded::byte_serialize(segment.as_bytes()).collect()
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 fn truncate_error_body(body: &str) -> String {

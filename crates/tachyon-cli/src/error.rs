@@ -1,4 +1,4 @@
-use std::fmt;
+use std::io;
 use std::path::PathBuf;
 
 use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
@@ -152,7 +152,6 @@ pub const fn api_error_code_label(code: ApiErrorCode) -> &'static str {
 }
 
 /// Write a diagnostic error line to `err` (always on `stderr`).
-pub fn write_error(err: &mut impl std::io::Write, error: &CliError) -> fmt::Result {
-    let _ = writeln!(err, "error: {error}");
-    Ok(())
+pub fn write_error(err: &mut impl std::io::Write, error: &CliError) -> io::Result<()> {
+    writeln!(err, "error: {error}")
 }

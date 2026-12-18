@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Overall service health status returned by `/api/health`.
+/// Overall service health status returned by `/api/v1/health`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {

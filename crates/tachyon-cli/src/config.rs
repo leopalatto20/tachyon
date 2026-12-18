@@ -38,6 +38,12 @@ impl ServerUrl {
                 reason: "URL must include a host".to_owned(),
             });
         }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(CliError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "URL must not include a query string or fragment".to_owned(),
+            });
+        }
         Ok(Self(trimmed.to_owned()))
     }
 
@@ -318,6 +324,9 @@ fn strip_toml_comment(line: &str) -> &str {
 
 fn parse_toml_string(raw: &str) -> Result<String, String> {
     if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.contains('\'') {
+            return Err("unexpected single quote inside literal string".to_owned());
+        }
         return Ok(inner.to_owned());
     }
     let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
@@ -326,6 +335,9 @@ fn parse_toml_string(raw: &str) -> Result<String, String> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Err("unescaped quote inside double-quoted string".to_owned());
+        }
         if ch == '\\' {
             match chars.next() {
                 Some('\\') => out.push('\\'),

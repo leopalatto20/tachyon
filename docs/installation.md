@@ -277,10 +277,10 @@ tachyon health
 
 Open the **Web Control Plane UI** in your browser at the same Control Plane URL (`http://127.0.0.1:8000` or `https://tachyon.your-tailnet.ts.net`):
 
-- `/` — **Live Run Board** (active jobs, runner slots, step progress, and live log streaming)
-- `/runs` — **Runs** (keyset-paginated workflow run history, cancel, and re-run)
-- `/repos` — **Repositories** (GitHub App pairing, available repo sync, and repo registration)
-- `/host` — **Host** (CPU/memory/disk telemetry, slot utilization, admission drain/resume, and NVMe cache stats)
+- `/` — **Live** (active jobs, runner slots, step progress, and live log streaming)
+- `/runs` — **History** (keyset-paginated workflow run history, cancel, and re-run)
+- `/repos` — **Repos** (GitHub App pairing, available repo sync, and repo registration)
+- `/host` — **Host & Cache** (CPU/memory/disk telemetry, slot utilization, admission drain/resume, and NVMe cache stats)
 
 See the [Web Control Plane UI Guide](web-ui.md) for a full tour.
 
@@ -307,7 +307,7 @@ The CLI calls `POST /api/v1/github/manifest`, opens the server's `Launch URL` (`
 ### Option B: Manifest Flow via Web UI
 
 1. Open `/repos` in the Web Control Plane UI.
-2. In the **GitHub App** card, click **Pair GitHub App** (or trigger it from the Command Palette).
+2. In the **Pair a GitHub App** card, click **Pair with Manifest** (or trigger it from the Command Palette).
 3. Optionally enter an **App Name** and **GitHub Organization**, enter your public **Webhook URL** (`https://<your-webhook-host>/webhooks/github`), and click **Create Manifest**.
 4. Follow the generated GitHub link to confirm creation of the App and return to Tachyon.
 
@@ -328,7 +328,7 @@ tachyon github login --manual \
 
 ### Install the GitHub App on Your Repositories
 
-Once pairing succeeds, open the printed **Install App** URL (`https://github.com/apps/<slug>/installations/new`)—or click the **Manage / Install** link in the GitHub App card on `/repos`—and install the App on your personal account or organization repositories.
+Once pairing succeeds, open the printed **Install App** URL (`https://github.com/apps/<slug>/installations/new`)—or click the **Manage on GitHub** link in the GitHub App card on `/repos`—and install the App on your personal account or organization repositories.
 
 Verify pairing and installation count:
 
@@ -357,7 +357,7 @@ tachyon repo add owner/repo
 tachyon repo list
 ```
 
-*(Alternatively, on `/repos` in the Web UI, switch to the **Available** tab and click **Register** next to any repository.)*
+*(Alternatively, on `/repos` in the Web UI, switch to the **Available on GitHub** tab and click **Enable** next to any repository.)*
 
 ### Migrate `.github/workflows/*.yml` with `repo doctor`
 

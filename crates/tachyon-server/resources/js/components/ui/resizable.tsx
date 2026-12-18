@@ -25,7 +25,10 @@ export function Resizable({ className, ...props }: ComponentProps<typeof BaseRes
 
 export function ResizablePanel({ className, ...props }: ComponentProps<typeof BaseResizablePanel>) {
     return (
-        <BaseResizablePanel {...props} className={mergePartClassName('min-h-0 min-w-0 overflow-hidden', className)} />
+        <BaseResizablePanel
+            {...props}
+            className={mergePartClassName('h-full min-h-0 min-w-0 overflow-hidden', className)}
+        />
     );
 }
 

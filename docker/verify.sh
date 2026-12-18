@@ -84,20 +84,27 @@ docker run --rm "${IMAGE}" bash -euo pipefail -c '
 pass "All required CI binaries and ./bin/Runner.Listener are present and executable"
 
 # ---------------------------------------------------------------------------
-# 3. Fail-fast when JIT_CONFIG is empty
+# 3. Fail-fast when JIT config is empty & accept ACTIONS_RUNNER_INPUT_JITCONFIG
 # ---------------------------------------------------------------------------
-echo "==> [3/5] Checking fail-fast on empty JIT_CONFIG"
+echo "==> [3/5] Checking JIT config env handling (ACTIONS_RUNNER_INPUT_JITCONFIG / JIT_CONFIG)"
 set +e
-empty_jit_output="$(docker run --rm -e JIT_CONFIG="" "${IMAGE}" 2>&1)"
+empty_jit_output="$(docker run --rm -e JIT_CONFIG="" -e ACTIONS_RUNNER_INPUT_JITCONFIG="" "${IMAGE}" 2>&1)"
 empty_jit_status=$?
 set -e
 if [[ "${empty_jit_status}" -eq 0 ]]; then
-    fail "Expected non-zero exit when JIT_CONFIG is empty"
+    fail "Expected non-zero exit when JIT config is empty"
 fi
-if [[ "${empty_jit_output}" != *"JIT_CONFIG is required"* ]]; then
-    fail "Unexpected error output for empty JIT_CONFIG: ${empty_jit_output}"
+if [[ "${empty_jit_output}" != *"is required"* ]]; then
+    fail "Unexpected error output for empty JIT config: ${empty_jit_output}"
 fi
-pass "Empty JIT_CONFIG fails fast with exit ${empty_jit_status}"
+set +e
+actions_jit_output="$(docker run --rm -e ACTIONS_RUNNER_INPUT_JITCONFIG="invalid-smoke-test-token" "${IMAGE}" 2>&1)"
+actions_jit_status=$?
+set -e
+if [[ "${actions_jit_output}" == *"is required"* ]]; then
+    fail "Entrypoint rejected ACTIONS_RUNNER_INPUT_JITCONFIG: ${actions_jit_output}"
+fi
+pass "JIT config env handling verified (empty fails fast with exit ${empty_jit_status}; ACTIONS_RUNNER_INPUT_JITCONFIG accepted, runner exited ${actions_jit_status})"
 
 # ---------------------------------------------------------------------------
 # 4. Ephemeral CA injection & multi-runtime TLS trust (curl, OpenSSL, Python, Node)

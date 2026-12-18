@@ -62,16 +62,10 @@ fn split_lines_preserving_empty(input: &str) -> Vec<&str> {
         return Vec::new();
     }
     input
+        .strip_suffix('\n')
+        .unwrap_or(input)
         .split('\n')
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let stripped = line.strip_suffix('\r').unwrap_or(line);
-            if idx + 1 == input.split('\n').count() && stripped.is_empty() && input.ends_with('\n') {
-                None
-            } else {
-                Some(stripped)
-            }
-        })
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect()
 }
 

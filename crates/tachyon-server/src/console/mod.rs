@@ -1,5 +1,4 @@
 mod cache_prune;
-mod inspire;
 mod logs_prune;
 mod serve;
 
@@ -11,7 +10,6 @@ pub use serve::Serve;
 
 #[schedule::tasks]
 fn schedule(schedule: &mut Schedule) {
-    schedule.command("inspire").hourly();
     schedule.command("cache:prune").every_fifteen_minutes();
     schedule.command("logs:prune").hourly();
 }

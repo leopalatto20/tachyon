@@ -123,27 +123,24 @@ async fn run_follow(
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    if !chunk.is_empty() {
-                        received_progress = true;
-                        consecutive_failures = 0;
-                    }
+                    let prev_seq = last_seq;
                     for event in parser.push(&chunk) {
                         if handle_sse_event(&event, &full_url, step_filter, &mut last_seq, style, out)? {
                             stream_completed = true;
                             break;
                         }
                     }
+                    if last_seq != prev_seq {
+                        received_progress = true;
+                        consecutive_failures = 0;
+                    }
                     if stream_completed {
                         break;
                     }
                 }
                 Ok(None) => {
-                    for event in parser.finish() {
-                        if handle_sse_event(&event, &full_url, step_filter, &mut last_seq, style, out)? {
-                            stream_completed = true;
-                            break;
-                        }
-                    }
+                    // Per the SSE spec, discard any unterminated trailing frame on EOF and let
+                    // the reconnect loop resume cleanly via `Last-Event-ID`.
                     break;
                 }
                 Err(err) => {

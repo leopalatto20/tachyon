@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use laravel::config::Section;
 
+use crate::config::resolve_absolute_path;
 use crate::support::{NonEmptyString, trim_non_empty};
 
 /// Default path to the host Docker daemon Unix socket.
@@ -103,11 +104,10 @@ impl DockerConfig {
         NonEmptyString::parse_optional(self.buildkit_host.as_deref())
     }
 
-    /// Return the normalized warm cache root path.
+    /// Return the normalized warm cache root path resolved to an absolute host directory.
     #[must_use]
-    pub fn warm_cache_root_path(&self) -> PathBuf {
-        let raw = trim_non_empty(Some(self.warm_cache_root.as_str())).unwrap_or(DEFAULT_WARM_CACHE_ROOT);
-        PathBuf::from(raw)
+    pub fn warm_cache_root_path(&self, base_path: &Path) -> PathBuf {
+        resolve_absolute_path(Some(self.warm_cache_root.as_str()), DEFAULT_WARM_CACHE_ROOT, base_path)
     }
 
     /// Return the configured runner image, falling back to [`DEFAULT_RUNNER_IMAGE`] if blank.
@@ -137,5 +137,59 @@ impl DockerConfig {
     #[must_use]
     pub fn reaper_launch_grace(&self) -> Duration {
         Duration::from_secs(self.reaper_launch_grace_seconds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::services::docker::{ContainerLabels, ContainerSpec, FencingToken, TargetPlatform, WarmCacheLayout};
+    use crate::support::{NonEmptyString, RunnerSlotId, WorkflowJobId};
+
+    use super::*;
+
+    #[test]
+    fn relative_warm_cache_root_produces_absolute_bind_sources() {
+        let config = DockerConfig {
+            socket_path: None,
+            runner_image: DEFAULT_RUNNER_IMAGE.to_owned(),
+            warm_cache_root: DEFAULT_WARM_CACHE_ROOT.to_owned(),
+            buildkit_host: None,
+            use_host_socket: false,
+            stop_grace_seconds: DEFAULT_STOP_GRACE_SECONDS,
+            host_memory_headroom_mb: DEFAULT_HOST_MEMORY_HEADROOM_MB,
+            pids_limit: DEFAULT_PIDS_LIMIT,
+            cpu_shares: DEFAULT_CPU_SHARES,
+            reaper_interval_seconds: DEFAULT_REAPER_INTERVAL_SECONDS,
+            reaper_launch_grace_seconds: DEFAULT_REAPER_LAUNCH_GRACE_SECONDS,
+        };
+
+        let resolved = config.warm_cache_root_path(Path::new("."));
+        assert!(
+            resolved.is_absolute(),
+            "expected absolute path, got {}",
+            resolved.display()
+        );
+        assert!(resolved.ends_with("storage/app/warm-cache"));
+
+        let layout = WarmCacheLayout::new(resolved, TargetPlatform::new("linux", "arm64"));
+        let labels = ContainerLabels::new(
+            RunnerSlotId::new(1),
+            WorkflowJobId::new(1),
+            FencingToken::new("boot-test", 1),
+        );
+        let spec =
+            ContainerSpec::new(NonEmptyString::parse("tachyon-runner:local").unwrap(), labels).with_warm_caches(layout);
+
+        let binds = spec.effective_binds();
+        assert!(!binds.is_empty());
+        for bind in &binds {
+            let source = bind.split(':').next().unwrap_or("");
+            assert!(
+                Path::new(source).is_absolute(),
+                "expected absolute bind source in `{bind}`"
+            );
+        }
     }
 }

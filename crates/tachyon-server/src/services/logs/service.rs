@@ -212,10 +212,11 @@ impl LogService {
         };
 
         // Spawn the non-blocking wiretap consumer when running inside a Tokio runtime.
+        // Hold a `Weak` reference so the task terminates once all `LogService` handles drop.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let consumer = service.clone();
+            let weak_inner = Arc::downgrade(&service.inner);
             handle.spawn(async move {
-                consumer.run_wiretap_consumer(rx).await;
+                Self::run_wiretap_consumer(weak_inner, rx).await;
             });
         }
 
@@ -323,6 +324,13 @@ impl LogService {
                 }
                 if !line.is_empty() {
                     complete_lines.push(line);
+                }
+            }
+            const MAX_PARTIAL_LINE_BYTES: usize = 64 * 1024;
+            if partial.len() > MAX_PARTIAL_LINE_BYTES {
+                let flushed = std::mem::take(partial);
+                if !flushed.is_empty() {
+                    complete_lines.push(flushed);
                 }
             }
 
@@ -524,9 +532,12 @@ impl LogService {
         prune_expired_logs(&self.inner.logs_dir, retention, &active_jobs)
     }
 
-    async fn run_wiretap_consumer(self, mut rx: mpsc::Receiver<WiretapEvent>) {
+    async fn run_wiretap_consumer(weak_inner: std::sync::Weak<LogServiceInner>, mut rx: mpsc::Receiver<WiretapEvent>) {
         while let Some(event) = rx.recv().await {
-            self.ingest_wiretap_event(event).await;
+            let Some(inner) = weak_inner.upgrade() else {
+                break;
+            };
+            Self { inner }.ingest_wiretap_event(event).await;
         }
     }
 

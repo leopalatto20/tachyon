@@ -21,9 +21,9 @@ pub struct CacheStatsResponse {
     pub committed_entries: u64,
     pub evicted_entries: u64,
     pub total_hits: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_entry_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_entry_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_repository: Vec<RepoCacheStatsResponse>,

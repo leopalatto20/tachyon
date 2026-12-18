@@ -368,7 +368,8 @@ impl ContainerDriver for BollardContainerDriver {
 
         let binds = spec.effective_binds();
         let host_config = HostConfig {
-            init: Some(true),
+            // The Tachyon runner image already runs `/usr/bin/tini` as PID 1;
+            // setting `init: Some(true)` would nest `tini` under `docker-init`.
             binds: (!binds.is_empty()).then_some(binds),
             extra_hosts: Some(spec.effective_extra_hosts()),
             cpu_shares: spec.resources.cpu_shares,

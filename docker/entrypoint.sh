@@ -78,12 +78,12 @@ if [[ "$#" -gt 0 ]]; then
     exec gosu runner "$@"
 fi
 
-if [[ -z "${JIT_CONFIG:-}" ]]; then
-    echo "tachyon-entrypoint: JIT_CONFIG is required and must be non-empty" >&2
+jit_config="${ACTIONS_RUNNER_INPUT_JITCONFIG:-${JIT_CONFIG:-}}"
+if [[ -z "${jit_config}" ]]; then
+    echo "tachyon-entrypoint: ACTIONS_RUNNER_INPUT_JITCONFIG (or JIT_CONFIG) is required and must be non-empty" >&2
     exit 1
 fi
 
-jit_config="${JIT_CONFIG}"
-unset JIT_CONFIG
+unset ACTIONS_RUNNER_INPUT_JITCONFIG JIT_CONFIG
 
 exec gosu runner ./run.sh --jitconfig "${jit_config}"

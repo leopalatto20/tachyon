@@ -87,29 +87,34 @@ export function CommandPaletteProvider({ children, onNavigate }: CommandPaletteP
     const [registry, setRegistry] = useState<Record<string, readonly CommandAction[]>>({});
     const returnFocusRef = useRef<HTMLElement | null>(null);
 
-    const handleOpenChange = useCallback((next: boolean) => {
-        setOpen((prev) => {
-            if (!prev && next && typeof document !== 'undefined') {
-                returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const applyOpenTransition = useCallback((prev: boolean, next: boolean) => {
+        if (!prev && next && typeof document !== 'undefined') {
+            returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+        if (prev && !next) {
+            const target = returnFocusRef.current;
+            returnFocusRef.current = null;
+            if (target && target.isConnected) {
+                queueMicrotask(() => {
+                    if (target.isConnected && document.activeElement !== target) {
+                        target.focus();
+                    }
+                });
             }
-            if (prev && !next) {
-                const target = returnFocusRef.current;
-                returnFocusRef.current = null;
-                if (target && target.isConnected) {
-                    queueMicrotask(() => {
-                        if (target.isConnected && document.activeElement !== target) {
-                            target.focus();
-                        }
-                    });
-                }
-            }
-            return next;
-        });
+        }
+        return next;
     }, []);
 
+    const handleOpenChange = useCallback(
+        (next: boolean) => {
+            setOpen((prev) => applyOpenTransition(prev, next));
+        },
+        [applyOpenTransition],
+    );
+
     const toggle = useCallback(() => {
-        handleOpenChange(!open);
-    }, [handleOpenChange, open]);
+        setOpen((prev) => applyOpenTransition(prev, !prev));
+    }, [applyOpenTransition]);
 
     const registerActions = useCallback((sourceId: string, nextActions: readonly CommandAction[]) => {
         setRegistry((prev) => ({ ...prev, [sourceId]: nextActions }));
@@ -129,9 +134,7 @@ export function CommandPaletteProvider({ children, onNavigate }: CommandPaletteP
         key: 'k',
         mod: true,
         allowInEditable: true,
-        handler: () => {
-            handleOpenChange(!open);
-        },
+        handler: toggle,
     });
 
     const actions = useMemo(() => Object.values(registry).flat(), [registry]);

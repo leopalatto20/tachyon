@@ -243,78 +243,118 @@ pub async fn patch_repository(id: i64, patch: Value) -> Result<RepositoryRespons
         ));
     };
 
-    let mut repository = find_repository(id).await?;
-    let current_env = repository
-        .extra_env_enc
-        .as_ref()
-        .map(|env| (**env).clone())
-        .unwrap_or_default();
-    let mut changes = repository.update();
-
-    for (field, value) in fields {
-        changes = match field.as_str() {
-            "labels" => {
-                let labels = match value {
-                    Value::Null => Vec::new(),
-                    other => {
-                        let raw: Vec<String> = serde_json::from_value(other)
-                            .map_err(|_| RepositoryError::Invalid("`labels` must be an array of strings".to_owned()))?;
-                        RunnerLabels::parse(raw)
-                            .map_err(|err| RepositoryError::Invalid(err.to_string()))?
-                            .into_vec()
-                    }
-                };
-                changes.labels_json(Json(labels))
-            }
-            "max_concurrency" => changes.max_concurrency(validate_max_concurrency(patch_integer(&field, &value)?)?),
-            "timeout_seconds" => changes.timeout_seconds(validate_timeout_seconds(patch_integer(&field, &value)?)?),
-            "docker_enabled" => {
-                let enabled = value
-                    .as_bool()
-                    .ok_or_else(|| RepositoryError::Invalid("`docker_enabled` must be a boolean".to_owned()))?;
-                changes.docker_enabled(enabled)
-            }
-            "extra_env" => {
-                let merged = merge_extra_env(current_env.clone(), value)?;
-                if merged.is_empty() {
-                    changes.extra_env_enc(None::<HashMap<String, String>>)
-                } else {
-                    changes.extra_env_enc(Some(merged))
-                }
-            }
-            "enabled" => {
-                return Err(RepositoryError::Invalid(
-                    "use POST /api/v1/repos/{id}/pause or /resume to change `enabled`".to_owned(),
-                ));
-            }
-            other => {
-                return Err(RepositoryError::Invalid(format!("field `{other}` cannot be patched")));
-            }
+    let repository = write_transaction(async move |_| {
+        lock_repository_row(id).await?;
+        let Some(mut repository) = Repository::find(id).await? else {
+            return Ok(Err(RepositoryError::NotFound));
         };
-    }
+        let current_env = repository
+            .extra_env_enc
+            .as_ref()
+            .map(|env| (**env).clone())
+            .unwrap_or_default();
+        let mut changes = repository.update();
 
-    changes.await?;
+        for (field, value) in fields {
+            changes = match field.as_str() {
+                "labels" => {
+                    let labels = match value {
+                        Value::Null => Vec::new(),
+                        other => {
+                            let raw: Vec<String> = match serde_json::from_value(other) {
+                                Ok(raw) => raw,
+                                Err(_) => {
+                                    return Ok(Err(RepositoryError::Invalid(
+                                        "`labels` must be an array of strings".to_owned(),
+                                    )));
+                                }
+                            };
+                            match RunnerLabels::parse(raw) {
+                                Ok(parsed) => parsed.into_vec(),
+                                Err(err) => return Ok(Err(RepositoryError::Invalid(err.to_string()))),
+                            }
+                        }
+                    };
+                    changes.labels_json(Json(labels))
+                }
+                "max_concurrency" => {
+                    let parsed = match patch_integer(&field, &value).and_then(validate_max_concurrency) {
+                        Ok(val) => val,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    changes.max_concurrency(parsed)
+                }
+                "timeout_seconds" => {
+                    let parsed = match patch_integer(&field, &value).and_then(validate_timeout_seconds) {
+                        Ok(val) => val,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    changes.timeout_seconds(parsed)
+                }
+                "docker_enabled" => {
+                    let Some(enabled) = value.as_bool() else {
+                        return Ok(Err(RepositoryError::Invalid(
+                            "`docker_enabled` must be a boolean".to_owned(),
+                        )));
+                    };
+                    changes.docker_enabled(enabled)
+                }
+                "extra_env" => {
+                    let merged = match merge_extra_env(current_env.clone(), value) {
+                        Ok(merged) => merged,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    if merged.is_empty() {
+                        changes.extra_env_enc(None::<HashMap<String, String>>)
+                    } else {
+                        changes.extra_env_enc(Some(merged))
+                    }
+                }
+                "enabled" => {
+                    return Ok(Err(RepositoryError::Invalid(
+                        "use POST /api/v1/repos/{id}/pause or /resume to change `enabled`".to_owned(),
+                    )));
+                }
+                other => {
+                    return Ok(Err(RepositoryError::Invalid(format!(
+                        "field `{other}` cannot be patched"
+                    ))));
+                }
+            };
+        }
 
-    let repository = find_repository(repository.id).await?;
+        changes.await?;
+        Ok(Ok(repository))
+    })
+    .await??;
+
     describe(&repository).await
 }
 
 /// Pause (`enabled = false`) or resume (`enabled = true`) a repository without losing config or history.
 pub async fn set_repository_enabled(id: i64, enabled: bool) -> Result<RepositoryResponse, RepositoryError> {
-    let mut repository = find_repository(id).await?;
+    let repository = write_transaction(async move |_| {
+        lock_repository_row(id).await?;
+        let Some(mut repository) = Repository::find(id).await? else {
+            return Ok(Err(RepositoryError::NotFound));
+        };
 
-    if enabled {
-        let installation = GithubInstallation::find(repository.local_installation_id().get()).await?;
-        if installation.is_none_or(|installation| installation.suspended_at.is_some()) {
-            return Err(RepositoryError::Conflict(
-                "repository's GitHub App installation is suspended; unsuspend it on GitHub first".to_owned(),
-            ));
+        if enabled {
+            let installation = GithubInstallation::find(repository.local_installation_id().get()).await?;
+            if installation.is_none_or(|installation| installation.suspended_at.is_some()) {
+                return Ok(Err(RepositoryError::Conflict(
+                    "repository's GitHub App installation is suspended; unsuspend it on GitHub first".to_owned(),
+                )));
+            }
         }
-    }
 
-    if repository.enabled != enabled {
-        update!(repository { enabled: enabled }).await?;
-    }
+        if repository.enabled != enabled {
+            update!(repository { enabled: enabled }).await?;
+        }
+
+        Ok(Ok(repository))
+    })
+    .await??;
 
     describe(&repository).await
 }

@@ -7,7 +7,7 @@ use laravel::model::{create, update};
 
 use crate::config::runner::RunnerConfig;
 use crate::models::{RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus};
-use crate::support::{canonical_label, trim_non_empty};
+use crate::support::{canonical_label, trim_non_empty, write_transaction};
 
 /// Ephemeral Docker runner containers always execute Linux workloads regardless of the host OS
 /// (e.g., Docker Desktop, OrbStack, or Colima on macOS).
@@ -93,7 +93,7 @@ pub async fn bootstrap_local_node_with(options: &BootstrapOptions) -> laravel::R
         runner_arch,
     ];
 
-    db::transaction(async |_| {
+    write_transaction(async move |_| {
         let now = laravel::now();
         let existing_node = match RunnerNode::query()
             .filter(RunnerNode::is_local.eq(true))

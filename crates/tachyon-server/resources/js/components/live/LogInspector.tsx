@@ -94,11 +94,14 @@ function deriveStepsFromLines(
         byStep.set(step.step_number, { ...step });
     }
 
+    const observedCounts = new Map<number, number>();
     for (const line of lines) {
         if (line.step_number === undefined) continue;
+        const count = (observedCounts.get(line.step_number) ?? 0) + 1;
+        observedCounts.set(line.step_number, count);
         const existing = byStep.get(line.step_number);
         if (existing) {
-            existing.line_count = Math.max(existing.line_count, 1);
+            existing.line_count = Math.max(existing.line_count, count);
             if (line.seq < existing.first_seq) existing.first_seq = line.seq;
             if (line.seq > existing.last_seq) existing.last_seq = line.seq;
             if (failedStepNumbers.has(line.step_number)) {
@@ -114,7 +117,7 @@ function deriveStepsFromLines(
                 step_number: line.step_number,
                 step_name: line.step_name ?? `Step ${line.step_number}`,
                 status,
-                line_count: 1,
+                line_count: count,
                 first_seq: line.seq,
                 last_seq: line.seq,
             });
@@ -131,6 +134,17 @@ function deriveStepsFromLines(
         }
     }
     return sorted;
+}
+
+const ansiCache = new WeakMap<JobLogLine, ReturnType<typeof parseAnsiLine>>();
+
+function getParsedAnsiLine(line: JobLogLine): ReturnType<typeof parseAnsiLine> {
+    let cached = ansiCache.get(line);
+    if (!cached) {
+        cached = parseAnsiLine(line.line);
+        ansiCache.set(line, cached);
+    }
+    return cached;
 }
 
 function isTerminalJob(status: JobStatus): boolean {
@@ -163,6 +177,8 @@ export function LogInspector({
     const [tailLocked, setTailLocked] = useState(true);
     const [unseenCount, setUnseenCount] = useState(0);
     const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
+    const [pendingJumpSeq, setPendingJumpSeq] = useState<number | null>(null);
+    const [lookupRefreshNonce, setLookupRefreshNonce] = useState(0);
 
     const [rerunOpen, setRerunOpen] = useState(false);
     const [rerunning, setRerunning] = useState(false);
@@ -173,22 +189,32 @@ export function LogInspector({
     const tailLockedRef = useRef(tailLocked);
     tailLockedRef.current = tailLocked;
     const seenSeqRef = useRef<Set<number>>(new Set());
+    const onMutatedRef = useRef(onMutated);
+    onMutatedRef.current = onMutated;
+    const loadedRunKeyRef = useRef<string | null>(null);
 
-    // Fetch jobs for the selected run.
+    // Fetch jobs for the selected run, refreshing silently when run status or job counts change.
     useEffect(() => {
         if (!run) {
+            loadedRunKeyRef.current = null;
             setJobs([]);
             setSelectedJobId(null);
             setJobsError(null);
             return;
         }
 
+        const runKey = `${run.repository_id}:${run.run_id}:${run.run_attempt}`;
+        const isSameRun = loadedRunKeyRef.current === runKey;
+
         const controller = new AbortController();
-        setJobsLoading(true);
+        if (!isSameRun) {
+            setJobsLoading(true);
+        }
         setJobsError(null);
 
         void fetchRunLookup(run.repository_id, run.run_id, controller.signal)
             .then((response) => {
+                loadedRunKeyRef.current = runKey;
                 setJobs(response.jobs);
                 setSelectedJobId((prev) => {
                     if (preferredJobId && response.jobs.some((job) => job.id === preferredJobId)) {
@@ -202,9 +228,11 @@ export function LogInspector({
             })
             .catch((err: unknown) => {
                 if (controller.signal.aborted) return;
-                setJobsError(err instanceof Error ? err.message : 'Failed to load run jobs');
-                setJobs([]);
-                setSelectedJobId(null);
+                if (!isSameRun) {
+                    setJobsError(err instanceof Error ? err.message : 'Failed to load run jobs');
+                    setJobs([]);
+                    setSelectedJobId(null);
+                }
             })
             .finally(() => {
                 if (!controller.signal.aborted) {
@@ -215,9 +243,27 @@ export function LogInspector({
         return () => {
             controller.abort();
         };
-    }, [run?.repository_id, run?.run_id, run?.run_attempt, preferredJobId]);
+    }, [
+        run?.repository_id,
+        run?.run_id,
+        run?.run_attempt,
+        run?.status,
+        run?.conclusion,
+        run?.completed_at,
+        run?.jobs.total,
+        run?.jobs.succeeded,
+        run?.jobs.failed,
+        run?.jobs.in_progress,
+        run?.jobs.queued,
+        run?.jobs.cancelled,
+        run?.jobs.skipped,
+        preferredJobId,
+        lookupRefreshNonce,
+    ]);
 
     const activeJob = useMemo(() => jobs.find((job) => job.id === selectedJobId) ?? null, [jobs, selectedJobId]);
+    const activeJobTerminalRef = useRef(false);
+    activeJobTerminalRef.current = activeJob ? isTerminalJob(activeJob.status) : false;
 
     const effectiveJobStatus: JobStatus =
         (streamCompletion?.status as JobStatus | undefined) ?? activeJob?.status ?? 'queued';
@@ -291,12 +337,24 @@ export function LogInspector({
                 try {
                     const parsed = JSON.parse((event as MessageEvent<string>).data) as JobLogStreamComplete;
                     setStreamCompletion(parsed);
+                    setJobs((prev) =>
+                        prev.map((job) =>
+                            job.id === selectedJobId
+                                ? {
+                                      ...job,
+                                      status: (parsed.status as JobStatus | undefined) ?? job.status,
+                                      conclusion: (parsed.conclusion as JobConclusion | undefined) ?? job.conclusion,
+                                  }
+                                : job,
+                        ),
+                    );
                 } catch {
                     // Keep existing status.
                 }
                 setStreamStatus('complete');
                 source.close();
-                onMutated?.();
+                setLookupRefreshNonce((n) => n + 1);
+                onMutatedRef.current?.();
             });
 
             source.onerror = () => {
@@ -320,12 +378,18 @@ export function LogInspector({
                 setBaseSteps(snapshot.steps);
                 setLines(deduped);
                 setLogsLoading(false);
-                openStream(maxSeq);
+                if (activeJobTerminalRef.current) {
+                    setStreamStatus('complete');
+                } else {
+                    openStream(maxSeq);
+                }
             })
             .catch(() => {
                 if (disposed) return;
                 setLogsLoading(false);
-                openStream(0);
+                if (!activeJobTerminalRef.current) {
+                    openStream(0);
+                }
             });
 
         return () => {
@@ -333,7 +397,7 @@ export function LogInspector({
             controller.abort();
             eventSource?.close();
         };
-    }, [selectedJobId, onMutated]);
+    }, [selectedJobId]);
 
     const failedStepNumbers = useMemo(() => {
         const set = new Set<number>();
@@ -458,13 +522,17 @@ export function LogInspector({
         }
         setTailLocked(false);
         setHighlightedSeq(firstFailureSeq);
-        queueMicrotask(() => {
-            const idx = filteredLinesRef.current.findIndex((line) => line.seq >= firstFailureSeq);
-            if (idx >= 0) {
-                virtualizer.scrollToIndex(idx, { align: 'center' });
-            }
-        });
-    }, [firstFailureSeq, searchQuery, sourceFilter, virtualizer]);
+        setPendingJumpSeq(firstFailureSeq);
+    }, [firstFailureSeq, searchQuery, sourceFilter]);
+
+    useEffect(() => {
+        if (pendingJumpSeq === null) return;
+        const idx = filteredLines.findIndex((line) => line.seq >= pendingJumpSeq);
+        if (idx >= 0) {
+            virtualizer.scrollToIndex(idx, { align: 'center' });
+            setPendingJumpSeq(null);
+        }
+    }, [pendingJumpSeq, filteredLines, virtualizer]);
 
     useEffect(() => {
         if (!inspectorRef) return;
@@ -870,7 +938,7 @@ export function LogInspector({
                                 if (!line) return null;
                                 const isHighlighted = highlightedSeq === line.seq;
                                 const isStderr = line.source === 'container_stderr';
-                                const segments = parseAnsiLine(line.line);
+                                const segments = getParsedAnsiLine(line);
 
                                 return (
                                     <div

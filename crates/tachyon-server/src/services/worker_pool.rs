@@ -363,17 +363,30 @@ async fn process_reserved_job(app: Application, config: WorkerPoolConfig, reserv
             }
         }
         Ok(Err(err)) => {
+            const MAX_ERROR_ATTEMPTS: u32 = 5;
             let error_msg = err.to_string();
-            tracing::warn!(
-                job_row_id = reserved.id,
-                attempts = reserved.attempts,
-                error = %error_msg,
-                "embedded job attempt errored; releasing for retry"
-            );
-            if let Err(release_err) =
-                release_job_row(&app, reserved.id, i64::from(reserved.attempts), DEFAULT_RETRY_DELAY).await
-            {
-                tracing::warn!(job_row_id = reserved.id, error = %release_err, "failed to release retrying job row");
+            if reserved.attempts >= MAX_ERROR_ATTEMPTS {
+                tracing::error!(
+                    job_row_id = reserved.id,
+                    attempts = reserved.attempts,
+                    error = %error_msg,
+                    "embedded job exceeded max error attempts; recording in failed_jobs"
+                );
+                if let Err(fail_err) = fail_job_row(&app, &config, &reserved, stored.id.as_deref(), &error_msg).await {
+                    tracing::warn!(job_row_id = reserved.id, error = %fail_err, "failed to record failed job row");
+                }
+            } else {
+                tracing::warn!(
+                    job_row_id = reserved.id,
+                    attempts = reserved.attempts,
+                    error = %error_msg,
+                    "embedded job attempt errored; releasing for retry"
+                );
+                if let Err(release_err) =
+                    release_job_row(&app, reserved.id, i64::from(reserved.attempts), DEFAULT_RETRY_DELAY).await
+                {
+                    tracing::warn!(job_row_id = reserved.id, error = %release_err, "failed to release retrying job row");
+                }
             }
         }
         Err(_) => {

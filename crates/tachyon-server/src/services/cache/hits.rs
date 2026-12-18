@@ -89,6 +89,7 @@ impl CacheHitCoalescer {
         }
 
         let count = batch.len();
+        let retry_batch = batch.clone();
         let result = write_transaction(async move |_| {
             for (entry_id, hit) in &batch {
                 let delta = hit.delta;
@@ -103,6 +104,21 @@ impl CacheHitCoalescer {
             Ok(())
         })
         .await;
+
+        if result.is_err()
+            && let Ok(mut map) = self.pending.lock()
+        {
+            for (entry_id, hit) in retry_batch {
+                map.entry(entry_id)
+                    .and_modify(|existing| {
+                        existing.delta = existing.delta.saturating_add(hit.delta);
+                        if hit.last_accessed_at > existing.last_accessed_at {
+                            existing.last_accessed_at = hit.last_accessed_at;
+                        }
+                    })
+                    .or_insert(hit);
+            }
+        }
 
         result.map(|()| count)
     }

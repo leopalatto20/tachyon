@@ -4,8 +4,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use laravel::db;
 use laravel::model::update;
 use thiserror::Error;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use crate::config::docker::DockerConfig;
@@ -135,7 +133,14 @@ impl<D: ContainerDriver> OrphanReaper<D> {
                 continue;
             }
 
-            self.driver.remove(&container.id).await?;
+            if let Err(err) = self.driver.remove(&container.id).await {
+                tracing::warn!(
+                    container_id = %container.id,
+                    error = %err,
+                    "Orphan Reaper failed to remove orphaned container; continuing pass"
+                );
+                continue;
+            }
             report.removed_containers.push(container.id);
         }
 
@@ -401,61 +406,6 @@ fn slot_in_launch_grace(
     within_launch_grace(slot_unix, now_unix, options.launch_grace)
 }
 
-/// Spawn the background periodic Orphan Reaper loop (default 60s) until `shutdown` is cancelled.
-pub fn spawn_periodic_reaper<D>(
-    reaper: OrphanReaper<D>,
-    interval: Duration,
-    shutdown: CancellationToken,
-) -> JoinHandle<()>
-where
-    D: ContainerDriver + 'static,
-{
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick because boot-time reconciliation already ran.
-        ticker.tick().await;
-
-        loop {
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    tracing::debug!("Orphan Reaper periodic loop shutting down");
-                    break;
-                }
-                _ = ticker.tick() => {
-                    match reaper.reconcile(ReaperMode::Periodic).await {
-                        Ok(report) => {
-                            if !report.removed_containers.is_empty()
-                                || !report.reset_slots.is_empty()
-                                || !report.reconciled_jobs.is_empty()
-                            {
-                                tracing::info!(
-                                    inspected = report.inspected_containers,
-                                    removed_containers = report.removed_containers.len(),
-                                    reset_slots = report.reset_slots.len(),
-                                    reconciled_jobs = report.reconciled_jobs.len(),
-                                    preserved_containers = report.preserved_active_containers,
-                                    preserved_busy_slots = report.preserved_busy_slots,
-                                    "Orphan Reaper periodic pass cleaned abandoned resources"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Orphan Reaper periodic pass failed");
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-
-/// Helper to run any async future while ensuring a spawned periodic reaper shuts down cleanly.
-pub async fn stop_reaper_task(shutdown: CancellationToken, handle: JoinHandle<()>) {
-    shutdown.cancel();
-    let _ = handle.await;
-}
-
 /// Run a single boot-time reconciliation pass with a custom driver, logging outcomes cleanly.
 pub async fn run_boot_reconciliation<D: ContainerDriver>(
     reaper: &OrphanReaper<D>,
@@ -545,10 +495,7 @@ async fn load_db_lease_snapshot(node_key: &str) -> laravel::Result<DbLeaseSnapsh
     let mut in_progress_jobs = Vec::new();
     if !local_slot_ids.is_empty() {
         let active_jobs = WorkflowJob::query()
-            .filter(
-                WorkflowJob::status.eq(WorkflowJobStatus::Queued)
-                    | WorkflowJob::status.eq(WorkflowJobStatus::InProgress),
-            )
+            .filter(WorkflowJob::status.eq(WorkflowJobStatus::InProgress))
             .get()
             .await?;
 

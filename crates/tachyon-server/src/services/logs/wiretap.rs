@@ -167,7 +167,11 @@ impl StreamReassembler {
                         content_type: event.content_type,
                         bytes: Vec::new(),
                     });
-                entry.bytes.extend_from_slice(&chunk);
+                let remaining = MAX_DECOMPRESSED_STREAM_BYTES.saturating_sub(entry.bytes.len());
+                if remaining > 0 {
+                    let take = chunk.len().min(remaining);
+                    entry.bytes.extend_from_slice(&chunk[..take]);
+                }
                 None
             }
             WiretapKind::EndOfStream {
