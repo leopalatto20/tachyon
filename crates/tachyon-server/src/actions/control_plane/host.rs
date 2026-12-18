@@ -2,9 +2,12 @@
 
 use std::path::Path;
 
+use laravel::db;
 use laravel::model::update;
+use serde::Serialize;
 use tachyon_shared::{
     HostAdmissionResponse, HostCacheRatio, HostNodeResponse, HostSaturation, HostStatusResponse, HostUtilization,
+    NodeStatus,
 };
 
 use super::ControlPlaneError;
@@ -15,6 +18,89 @@ use crate::services::cache::CacheLookupCounters;
 use crate::services::host_telemetry::percent;
 use crate::services::{HostTelemetry, SlotReleaseNotifier};
 use crate::support::write_transaction;
+
+/// Lightweight local node summary shared on every Inertia response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SharedNodeStatus {
+    pub status: NodeStatus,
+    pub bootstrapped: bool,
+    pub node_key: Option<String>,
+    pub name: Option<String>,
+    pub hostname: Option<String>,
+    pub max_slots: i32,
+    pub slots_busy: u64,
+    pub slots_total: u64,
+}
+
+impl SharedNodeStatus {
+    /// Fallback summary when the database is not migrated or the local node is not bootstrapped.
+    #[must_use]
+    pub const fn offline() -> Self {
+        Self {
+            status: NodeStatus::Offline,
+            bootstrapped: false,
+            node_key: None,
+            name: None,
+            hostname: None,
+            max_slots: 0,
+            slots_busy: 0,
+            slots_total: 0,
+        }
+    }
+}
+
+/// Inspect the local runner node for Inertia shared props without failing when unbootstrapped or offline.
+pub async fn shared_node_status() -> SharedNodeStatus {
+    let Ok(connection) = db::default_connection() else {
+        return SharedNodeStatus::offline();
+    };
+    let has_nodes_table = connection.schema().has_table("runner_nodes").await.unwrap_or(false);
+    if !has_nodes_table {
+        return SharedNodeStatus::offline();
+    }
+
+    let node = match local_node().await {
+        Ok(Some(node)) => node,
+        Ok(None) => return SharedNodeStatus::offline(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to query local runner node for Inertia shared props");
+            return SharedNodeStatus::offline();
+        }
+    };
+
+    let (slots_busy, slots_total) = match RunnerSlot::query()
+        .filter(RunnerSlot::runner_node_id.eq(node.id))
+        .get()
+        .await
+    {
+        Ok(slots) => {
+            let total = u64::try_from(slots.len()).unwrap_or(u64::MAX);
+            let busy = u64::try_from(
+                slots
+                    .iter()
+                    .filter(|slot| slot.status == RunnerSlotStatus::Busy)
+                    .count(),
+            )
+            .unwrap_or(u64::MAX);
+            (busy, total)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to query runner slots for Inertia shared props");
+            (0, u64::try_from(node.max_slots).unwrap_or(0))
+        }
+    };
+
+    SharedNodeStatus {
+        status: node.status.into(),
+        bootstrapped: true,
+        node_key: Some(node.node_key),
+        name: Some(node.name),
+        hostname: Some(node.hostname),
+        max_slots: node.max_slots,
+        slots_busy,
+        slots_total,
+    }
+}
 
 /// Report utilization, saturation, cache effectiveness, and labels of the local runner node.
 pub async fn host_status(

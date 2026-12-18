@@ -6,6 +6,7 @@ use http::{HeaderMap, StatusCode};
 use laravel::config::Section;
 use laravel::http::{Next, middleware};
 use laravel::prelude::*;
+use serde::Serialize;
 use tachyon_shared::ApiErrorCode;
 
 use crate::config::surfaces::SurfacesConfig;
@@ -15,7 +16,7 @@ use crate::http::api::ApiError;
 pub const TAILSCALE_USER_LOGIN_HEADER: &str = "tailscale-user-login";
 
 /// Authenticated Tailscale user identity attached to Control Plane request extensions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TailscaleIdentity {
     pub login: String,
     pub bypassed: bool,

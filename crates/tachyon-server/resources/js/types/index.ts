@@ -20,6 +20,7 @@ export type {
     NodeStatus,
     RunnerSlotState,
 } from './host';
+export type { SharedNodeStatus, SharedPageProps, TailscaleUser } from './inertia';
 export type {
     JobLogLine,
     JobLogsResponse,

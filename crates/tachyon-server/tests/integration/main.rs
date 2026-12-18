@@ -19,5 +19,6 @@ mod https_proxy;
 mod local_node_bootstrap;
 mod log_pipeline;
 mod repositories_api;
+mod shell_routes;
 mod supervised_daemon;
 mod welcome;

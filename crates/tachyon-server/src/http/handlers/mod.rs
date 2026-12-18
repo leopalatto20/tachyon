@@ -14,4 +14,4 @@ pub mod repository_resumes;
 pub mod run_lookups;
 pub mod run_reruns;
 pub mod runs;
-pub mod welcome;
+pub mod shell;
