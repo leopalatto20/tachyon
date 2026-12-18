@@ -128,3 +128,31 @@ async fn shell_routes_share_bootstrapped_and_draining_node_status() {
 
     let _ = std::fs::remove_file(db_path);
 }
+
+#[laravel::test]
+async fn web_panel_links_and_serves_tachyon_favicon() {
+    let app = app::testing::configure()
+        .with_envs([
+            ("TACHYON_TAILSCALE_ALLOWED_LOGINS", "alice@example.com"),
+            ("TACHYON_TAILSCALE_DEV_BYPASS", "false"),
+        ])
+        .create();
+
+    app.get("/")
+        .header("Tailscale-User-Login", "alice@example.com")
+        .await
+        .assert_ok()
+        .assert_see_html(r#"<link rel="icon" href="/favicon.svg" type="image/svg+xml">"#)
+        .assert_see_html(r#"<link rel="icon" href="/favicon.ico" sizes="any">"#);
+
+    app.get("/favicon.svg")
+        .await
+        .assert_ok()
+        .assert_header_contains("content-type", "image/svg+xml")
+        .assert_see("#10B981");
+
+    app.get("/favicon.ico")
+        .await
+        .assert_ok()
+        .assert_header_contains("content-type", "image/");
+}
