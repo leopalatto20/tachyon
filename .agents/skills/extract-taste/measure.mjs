@@ -29,9 +29,13 @@ function findChrome() {
   }
   const candidates = [
     process.env.CHROME_PATH,
-    ...['Google Chrome', 'Chromium', 'Microsoft Edge', 'Brave Browser', 'Google Chrome Canary'].flatMap((n) => [`/Applications/${n}.app/Contents/MacOS/${n}`, `${home}/Applications/${n}.app/Contents/MacOS/${n}`]),
+    ...['Google Chrome', 'Google Chrome for Testing', 'Chromium', 'Microsoft Edge', 'Brave Browser', 'Google Chrome Canary'].flatMap((n) => [`/Applications/${n}.app/Contents/MacOS/${n}`, `${home}/Applications/${n}.app/Contents/MacOS/${n}`]),
     ...['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser'].flatMap((n) => [`/usr/bin/${n}`, `/snap/bin/${n}`, `/usr/local/bin/${n}`]),
     ...win.flatMap((d) => [join(d, 'Google/Chrome/Application/chrome.exe'), join(d, 'Microsoft/Edge/Application/msedge.exe'), join(d, 'BraveSoftware/Brave-Browser/Application/brave.exe')]),
+    ...cached(join(home, '.t3/tools/chrome-headless-shell/mac-arm64'), /^\d/, ['chrome-headless-shell']),
+    ...cached(join(home, '.t3/tools/chrome-headless-shell/mac-x64'), /^\d/, ['chrome-headless-shell']),
+    ...cached(join(home, '.t3/tools/chrome-headless-shell/linux64'), /^\d/, ['chrome-headless-shell']),
+    ...cached(join(home, '.t3/tools/chrome-headless-shell/win64'), /^\d/, ['chrome-headless-shell.exe']),
     ...cached(join(home, 'Library/Caches/ms-playwright'), /^chromium-\d/, ['chrome-mac/Chromium.app/Contents/MacOS/Chromium']),
     ...cached(join(home, 'Library/Caches/ms-playwright'), /^chromium-\d/, ['chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium']),
     ...cached(join(home, '.cache/ms-playwright'), /^chromium-\d/, ['chrome-linux/chrome']),
@@ -91,8 +95,14 @@ async function withPage(fn) {
     await send('Runtime.enable')
     return await fn(send, events, errors)
   } finally {
+    try {
+      input.destroy()
+      output.destroy()
+    } catch {}
     browser.kill()
     await new Promise((r) => setTimeout(r, 300))
+    if (browser.exitCode === null) browser.kill('SIGKILL')
+    browser.unref()
     try {
       rmSync(profile, { recursive: true, force: true })
     } catch {}
@@ -100,7 +110,10 @@ async function withPage(fn) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const timeout =(p, ms) => Promise.race([p, sleep(ms).then(() => undefined)])
+const timeout = (p, ms) => {
+  let t
+  return Promise.race([p, new Promise((r) => { t = setTimeout(r, ms); t.unref?.() })]).finally(() => clearTimeout(t))
+}
 
 async function go(send, events, url) {
   const loaded = events('Page.loadEventFired')

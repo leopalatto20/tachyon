@@ -54,3 +54,4 @@ Pure documentation, comment, or formatting-only edits may skip the live pass and
    - `tachyon-cli`: black-box binary tests via `assert_cmd` in `crates/tachyon-cli/tests/`.
    - `tachyon-shared`: pure unit tests for DTO serialization and invariants.
 6. **Proactive live verification:** Passing `./scripts/verify.sh` alone is not enough for runtime or user-facing changes. Always run `.agents/skills/verify-tachyon/SKILL.md` on affected features without waiting to be prompted, and cite the live evidence (or any concrete unmet precondition) in your final response.
+7. **Keep tracked skills:** Never delete `.agents/skills/` or `skills-lock.json` during branch or prototype cleanup unless explicitly asked.
