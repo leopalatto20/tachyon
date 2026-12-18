@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 pub const REDACTION_MASK: &str = "***";
 
 const ADD_MASK_DIRECTIVE: &str = "::add-mask::";
+/// Minimum byte length for a registered secret so short env values like `"1"` or `"0"`
+/// do not corrupt timestamps, exit codes, and ordinary log lines.
+const MIN_SECRET_LEN: usize = 4;
 
 /// Per-job secret masker that redacts injected credentials (JIT config, proxy tokens, extra env)
 /// and dynamically registered `::add-mask::<secret>` workflow commands before persistence or streaming.
@@ -23,7 +26,7 @@ impl SecretMasker {
     /// Register a secret string to be redacted from all subsequent log lines for this job.
     pub fn register_secret(&mut self, secret: &str) {
         let trimmed = secret.trim_matches(['\r', '\n']);
-        if trimmed.is_empty() {
+        if trimmed.len() < MIN_SECRET_LEN {
             return;
         }
         if self.secrets.insert(trimmed.to_owned()) {
@@ -40,7 +43,7 @@ impl SecretMasker {
         let mut changed = false;
         for secret in secrets {
             let trimmed = secret.as_ref().trim_matches(['\r', '\n']);
-            if !trimmed.is_empty() && self.secrets.insert(trimmed.to_owned()) {
+            if trimmed.len() >= MIN_SECRET_LEN && self.secrets.insert(trimmed.to_owned()) {
                 changed = true;
             }
         }

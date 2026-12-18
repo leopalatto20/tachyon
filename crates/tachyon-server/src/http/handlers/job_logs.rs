@@ -106,19 +106,18 @@ pub async fn stream(
     headers: HeaderMap,
     logs: Inject<LogService>,
 ) -> Result<axum::response::Response, JobLogsHttpError> {
+    let last_event_id = parse_last_event_id(&headers, query.last_event_id)?;
+
+    // Subscribe *before* checking DB terminal state or replaying NVMe so neither live lines
+    // nor a concurrent completion event can be missed.
+    let subscribed_rx = logs.subscribe(job_id);
+
     let Some(job) = WorkflowJob::find(job_id).await? else {
         return Err(JobLogsHttpError::NotFound(job_id));
     };
 
-    let last_event_id = parse_last_event_id(&headers, query.last_event_id)?;
     let is_already_terminal = job.status.is_terminal();
-
-    // Subscribe *before* replaying NVMe so zero lines can be lost between disk read and live tailing.
-    let live_rx = if is_already_terminal {
-        None
-    } else {
-        Some(logs.subscribe(job_id))
-    };
+    let live_rx = (!is_already_terminal).then_some(subscribed_rx);
 
     let logs_service = (*logs).clone();
     let initial_status = status_label(job.status).to_owned();

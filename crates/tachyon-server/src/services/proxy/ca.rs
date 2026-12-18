@@ -272,6 +272,7 @@ pub struct ProxyCa {
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
     issuer: Issuer<'static, KeyPair>,
+    crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     leaf_ttl: Duration,
     leaf_cache: Mutex<LeafCertCache>,
 }
@@ -306,12 +307,14 @@ impl ProxyCa {
         write_file_atomic(&key_path, encrypted_key.as_bytes(), true)?;
 
         let issuer = Issuer::new(build_root_ca_params(), key_pair);
+        let abs_cert_path = fs::canonicalize(&cert_path).unwrap_or(cert_path);
 
         Ok(Self {
-            ca_cert_path: cert_path,
+            ca_cert_path: abs_cert_path,
             ca_cert_pem,
             ca_cert_der,
             issuer,
+            crypto_provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             leaf_ttl: leaf_ttl.max(Duration::from_secs(60)),
             leaf_cache: Mutex::new(LeafCertCache::new(leaf_cache_capacity)),
         })
@@ -332,12 +335,14 @@ impl ProxyCa {
         let decrypted_key = decrypt_envelope(encrypter, AAD_PROXY_CA_PRIVATE_KEY_PEM, encrypted_key.trim())?;
         let key_pair = KeyPair::from_pem(decrypted_key.expose_secret())?;
         let issuer = Issuer::new(build_root_ca_params(), key_pair);
+        let abs_cert_path = fs::canonicalize(cert_path).unwrap_or_else(|_| cert_path.to_path_buf());
 
         Ok(Self {
-            ca_cert_path: cert_path.to_path_buf(),
+            ca_cert_path: abs_cert_path,
             ca_cert_pem,
             ca_cert_der,
             issuer,
+            crypto_provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             leaf_ttl: leaf_ttl.max(Duration::from_secs(60)),
             leaf_cache: Mutex::new(LeafCertCache::new(leaf_cache_capacity)),
         })
@@ -378,8 +383,7 @@ impl ProxyCa {
         let (leaf_der, leaf_key_der) = self.mint_leaf_certificate(&normalized)?;
         let chain = vec![leaf_der, self.ca_cert_der.clone()];
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut config = ServerConfig::builder_with_provider(provider)
+        let mut config = ServerConfig::builder_with_provider(Arc::clone(&self.crypto_provider))
             .with_safe_default_protocol_versions()
             .map_err(|err| CaError::TlsConfig {
                 host: normalized.clone(),

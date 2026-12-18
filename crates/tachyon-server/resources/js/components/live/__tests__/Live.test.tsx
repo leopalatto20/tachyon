@@ -563,4 +563,73 @@ describe('Live Run Board & Streaming Log Inspector', () => {
         });
         expect(container.querySelector('[data-slot="log-inspector"]')).toBeTruthy();
     });
+
+    it('updates job tab badges when run transitions from in_progress to completed without remounting', async () => {
+        const { LogInspector } = await import('@/components/live/LogInspector');
+        let lookupCount = 0;
+
+        const runningRun = SAMPLE_RUNS.runs[0]!;
+        const matrixJobs = [
+            SAMPLE_LOOKUP.jobs[0]!,
+            {
+                ...SAMPLE_LOOKUP.jobs[0]!,
+                id: 102,
+                github_job_id: 9002,
+                name: 'test (arm64)',
+                status: 'in_progress' as const,
+                conclusion: undefined,
+            },
+        ];
+        const initialLookup: RunLookupResponse = {
+            run: runningRun,
+            jobs: matrixJobs,
+        };
+        const completedRun = {
+            ...runningRun,
+            status: 'completed' as const,
+            conclusion: 'success' as const,
+            completed_at: '2026-12-18T02:02:00Z',
+            jobs: { total: 2, queued: 0, in_progress: 0, succeeded: 2, failed: 0, cancelled: 0, skipped: 0 },
+        };
+        const completedLookup: RunLookupResponse = {
+            run: completedRun,
+            jobs: matrixJobs.map((job) => ({
+                ...job,
+                status: 'completed' as const,
+                conclusion: 'success' as const,
+            })),
+        };
+
+        fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.startsWith('/api/v1/runs/lookup')) {
+                lookupCount += 1;
+                return new Response(JSON.stringify(lookupCount === 1 ? initialLookup : completedLookup), {
+                    status: 200,
+                });
+            }
+            if (url.startsWith('/api/v1/jobs/')) {
+                return new Response(JSON.stringify(SAMPLE_LOGS), { status: 200 });
+            }
+            return new Response(JSON.stringify({ code: 'not_found', message: 'not found' }), { status: 404 });
+        });
+
+        const { rerender } = render(<LogInspector run={runningRun} />);
+
+        const tablist = await screen.findByRole('tablist', { name: 'Jobs in workflow run' });
+        await waitFor(() => {
+            const tabs = within(tablist).getAllByRole('tab');
+            expect(tabs.length).toBe(2);
+            expect(within(tabs[0]!).getByLabelText('In Progress')).toBeTruthy();
+        });
+
+        rerender(<LogInspector run={completedRun} />);
+
+        await waitFor(() => {
+            expect(lookupCount).toBeGreaterThanOrEqual(2);
+            const tabs = within(tablist).getAllByRole('tab');
+            expect(within(tabs[0]!).getByLabelText('Success')).toBeTruthy();
+            expect(within(tabs[1]!).getByLabelText('Success')).toBeTruthy();
+        });
+    });
 });

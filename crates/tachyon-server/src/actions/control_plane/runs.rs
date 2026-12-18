@@ -131,7 +131,10 @@ impl RunTarget {
         };
 
         let jobs = scoped.order_by(WorkflowJob::id.asc()).get().await?;
-        Ok(keep_latest_attempts(jobs))
+        Ok(match &self.scope {
+            RunScope::RunId(_) => keep_latest_attempts(jobs),
+            RunScope::Sha(_) | RunScope::Branch(_) => keep_latest_workflow_runs(jobs),
+        })
     }
 }
 
@@ -202,23 +205,35 @@ pub async fn list_runs(filters: RunListFilters) -> Result<RunListResponse, Contr
         .then(|| keys.last().map(|(_, _, _, first_job_id)| first_job_id.to_string()))
         .flatten();
 
-    let run_ids: Vec<i64> = keys.iter().map(|(_, run_id, _, _)| *run_id).collect();
-    let mut jobs_by_run: HashMap<(i64, i64, i32), Vec<WorkflowJob>> = HashMap::new();
-    if !run_ids.is_empty() {
-        for job in WorkflowJob::query()
-            .filter(WorkflowJob::github_run_id.is_in(run_ids))
-            .order_by(WorkflowJob::id.asc())
-            .get()
-            .await?
-        {
-            jobs_by_run
-                .entry((job.repository_id, job.github_run_id, job.run_attempt))
-                .or_default()
-                .push(job);
-        }
+    if keys.is_empty() {
+        return Ok(RunListResponse {
+            runs: Vec::new(),
+            next_cursor: None,
+        });
     }
 
-    let repository_ids: Vec<i64> = keys.iter().map(|(repository_id, _, _, _)| *repository_id).collect();
+    let mut run_ids: Vec<i64> = keys.iter().map(|(_, run_id, _, _)| *run_id).collect();
+    run_ids.sort_unstable();
+    run_ids.dedup();
+    let mut jobs_by_run: HashMap<(i64, i64, i32), Vec<WorkflowJob>> = HashMap::new();
+    for job in WorkflowJob::query()
+        .when_some(repository_id, |query, id| {
+            query.filter(WorkflowJob::repository_id.eq(id))
+        })
+        .filter(WorkflowJob::github_run_id.is_in(run_ids))
+        .order_by(WorkflowJob::id.asc())
+        .get()
+        .await?
+    {
+        jobs_by_run
+            .entry((job.repository_id, job.github_run_id, job.run_attempt))
+            .or_default()
+            .push(job);
+    }
+
+    let mut repository_ids: Vec<i64> = keys.iter().map(|(repository_id, _, _, _)| *repository_id).collect();
+    repository_ids.sort_unstable();
+    repository_ids.dedup();
     let repositories: HashMap<i64, Repository> = Repository::query()
         .filter(Repository::id.is_in(repository_ids))
         .get()
@@ -347,6 +362,23 @@ fn keep_latest_attempts(jobs: Vec<WorkflowJob>) -> Vec<WorkflowJob> {
     }
     jobs.into_iter()
         .filter(|job| latest.get(&job.github_run_id) == Some(&job.run_attempt))
+        .collect()
+}
+
+/// Keep only the newest run (highest `github_run_id`) and its latest `run_attempt` per workflow
+/// on a commit, so superseded or retried runs on the same SHA do not poison poll outcomes.
+fn keep_latest_workflow_runs(jobs: Vec<WorkflowJob>) -> Vec<WorkflowJob> {
+    let latest_attempts = keep_latest_attempts(jobs);
+    let mut newest_run_by_workflow: HashMap<Option<String>, i64> = HashMap::new();
+    for job in &latest_attempts {
+        let entry = newest_run_by_workflow
+            .entry(job.workflow_name.clone())
+            .or_insert(job.github_run_id);
+        *entry = (*entry).max(job.github_run_id);
+    }
+    latest_attempts
+        .into_iter()
+        .filter(|job| newest_run_by_workflow.get(&job.workflow_name) == Some(&job.github_run_id))
         .collect()
 }
 

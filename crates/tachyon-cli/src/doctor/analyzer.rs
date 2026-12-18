@@ -47,9 +47,6 @@ pub fn analyze_workflow_source(rel_path: &str, source: &str, target: &TargetCapa
     for job in jobs {
         // Reusable workflow call jobs (`uses: ...`) without `runs-on:` are valid and require no runner migration.
         let Some(runs_on) = job.runs_on else {
-            if job.has_uses {
-                continue;
-            }
             continue;
         };
 
@@ -134,7 +131,6 @@ impl QuotePreference {
 #[derive(Debug)]
 struct ExtractedJob {
     id: String,
-    has_uses: bool,
     runs_on: Option<ParsedRunsOn>,
 }
 
@@ -470,11 +466,11 @@ where
     }
 
     // Multi-label selector containing an incompatible GitHub-hosted runner OS.
-    if let Some((label, runner_os)) = job_labels
-        .iter()
-        .find_map(|label| github_hosted_runner_os(label).map(|os| (label, os)))
-        && runner_os != target_os
-    {
+    if let Some((label, runner_os)) = job_labels.iter().find_map(|label| {
+        github_hosted_runner_os(label)
+            .filter(|&os| os != target_os)
+            .map(|os| (label, os))
+    }) {
         return Some(WorkflowDiagnostic {
             file: rel_path.to_owned(),
             job_id: Some(job_id.to_owned()),
@@ -759,11 +755,13 @@ fn find_flow_sequence_end(source: &str, start_byte: usize, fallback_end: usize) 
     let mut in_double = false;
     let mut escaped = false;
     let mut in_comment = false;
+    let mut prev_was_ws = false;
 
     while let Some((rel_idx, ch)) = chars.next() {
         if in_comment {
             if ch == '\n' {
                 in_comment = false;
+                prev_was_ws = true;
             }
             continue;
         }
@@ -774,6 +772,7 @@ fn find_flow_sequence_end(source: &str, start_byte: usize, fallback_end: usize) 
                 escaped = true;
             } else if ch == '"' {
                 in_double = false;
+                prev_was_ws = false;
             }
             continue;
         }
@@ -783,23 +782,39 @@ fn find_flow_sequence_end(source: &str, start_byte: usize, fallback_end: usize) 
                     chars.next();
                 } else {
                     in_single = false;
+                    prev_was_ws = false;
                 }
             }
             continue;
         }
 
         match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => in_comment = true,
-            '[' => depth += 1,
+            '"' => {
+                in_double = true;
+                prev_was_ws = false;
+            }
+            '\'' => {
+                in_single = true;
+                prev_was_ws = false;
+            }
+            '#' if prev_was_ws => {
+                in_comment = true;
+                prev_was_ws = false;
+            }
+            '[' => {
+                depth += 1;
+                prev_was_ws = false;
+            }
             ']' => {
                 depth -= 1;
                 if depth == 0 {
                     return start_byte + rel_idx + 1;
                 }
+                prev_was_ws = false;
             }
-            _ => {}
+            _ => {
+                prev_was_ws = ch.is_whitespace();
+            }
         }
     }
 
@@ -963,7 +978,6 @@ fn parse_single_job(
     };
     cursor.next();
 
-    let mut has_uses = false;
     let mut runs_on = None;
 
     while let Some((ev, _)) = cursor.peek() {
@@ -985,10 +999,6 @@ fn parse_single_job(
         };
 
         match field.as_deref() {
-            Some("uses") => {
-                has_uses = true;
-                cursor.skip_value();
-            }
             Some("runs-on") => {
                 runs_on = parse_runs_on_value(cursor, source, char_offsets);
             }
@@ -996,11 +1006,7 @@ fn parse_single_job(
         }
     }
 
-    Some(ExtractedJob {
-        id: job_id,
-        has_uses,
-        runs_on,
-    })
+    Some(ExtractedJob { id: job_id, runs_on })
 }
 
 fn parse_runs_on_value(
@@ -1107,10 +1113,23 @@ fn find_block_dash_byte(source: &str, seq_start_byte: usize) -> usize {
     if source.as_bytes().get(seq_start_byte) == Some(&b'-') {
         return seq_start_byte;
     }
-    if let Some(rest) = source.get(seq_start_byte..)
-        && let Some(rel) = rest.find('-')
-    {
-        return seq_start_byte + rel;
+    if let Some(rest) = source.get(seq_start_byte..) {
+        let mut in_comment = false;
+        for (rel, ch) in rest.char_indices() {
+            if in_comment {
+                if ch == '\n' {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if ch == '#' {
+                in_comment = true;
+                continue;
+            }
+            if ch == '-' {
+                return seq_start_byte + rel;
+            }
+        }
     }
     seq_start_byte
 }

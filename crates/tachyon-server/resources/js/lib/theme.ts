@@ -63,33 +63,35 @@ export function toggleTheme(): Theme {
     return applyTheme(getResolvedTheme() === 'dark' ? 'light' : 'dark');
 }
 
+let storageListenerAttached = false;
+
+function handleSharedStorage(event: StorageEvent): void {
+    if (event.key !== THEME_STORAGE_KEY) {
+        return;
+    }
+
+    const nextTheme = isTheme(event.newValue) ? event.newValue : DEFAULT_THEME;
+    if (typeof document !== 'undefined') {
+        document.documentElement.dataset.theme = nextTheme;
+        document.documentElement.style.colorScheme = nextTheme;
+    }
+    notifyListeners();
+}
+
 export function subscribeTheme(listener: () => void): () => void {
     listeners.add(listener);
 
-    if (typeof window === 'undefined') {
-        return () => {
-            listeners.delete(listener);
-        };
+    if (typeof window !== 'undefined' && !storageListenerAttached) {
+        window.addEventListener('storage', handleSharedStorage);
+        storageListenerAttached = true;
     }
-
-    const handleStorage = (event: StorageEvent) => {
-        if (event.key !== THEME_STORAGE_KEY) {
-            return;
-        }
-
-        const nextTheme = isTheme(event.newValue) ? event.newValue : DEFAULT_THEME;
-        if (typeof document !== 'undefined') {
-            document.documentElement.dataset.theme = nextTheme;
-            document.documentElement.style.colorScheme = nextTheme;
-        }
-        listener();
-    };
-
-    window.addEventListener('storage', handleStorage);
 
     return () => {
         listeners.delete(listener);
-        window.removeEventListener('storage', handleStorage);
+        if (typeof window !== 'undefined' && listeners.size === 0 && storageListenerAttached) {
+            window.removeEventListener('storage', handleSharedStorage);
+            storageListenerAttached = false;
+        }
     };
 }
 

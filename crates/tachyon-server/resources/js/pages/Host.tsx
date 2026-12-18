@@ -162,22 +162,25 @@ export default function Host() {
         };
     }, [loadAll]);
 
+    const startSilentReload = useCallback(() => {
+        activeRequestRef.current?.abort();
+        const controller = new AbortController();
+        activeRequestRef.current = controller;
+        void loadAll({ silent: true, signal: controller.signal });
+    }, [loadAll]);
+
     useEffect(() => {
         const intervalId = window.setInterval(() => {
             if (typeof document !== 'undefined' && document.hidden) {
                 return;
             }
-            const controller = new AbortController();
-            activeRequestRef.current = controller;
-            void loadAll({ silent: true, signal: controller.signal });
+            startSilentReload();
         }, POLL_INTERVAL_MS);
 
         const handleVisibility = () => {
             if (typeof document !== 'undefined' && !document.hidden) {
                 setNowMs(Date.now());
-                const controller = new AbortController();
-                activeRequestRef.current = controller;
-                void loadAll({ silent: true, signal: controller.signal });
+                startSilentReload();
             }
         };
 
@@ -185,8 +188,10 @@ export default function Host() {
         return () => {
             window.clearInterval(intervalId);
             document.removeEventListener('visibilitychange', handleVisibility);
+            activeRequestRef.current?.abort();
+            activeRequestRef.current = null;
         };
-    }, [loadAll]);
+    }, [startSilentReload]);
 
     const hasActiveSlots = useMemo(
         () => (hostStatus?.slots ?? []).some((slot) => slot.state !== 'idle'),
@@ -219,13 +224,13 @@ export default function Host() {
             } else {
                 toast.info('Node is already draining');
             }
-            void loadAll({ silent: true });
+            startSilentReload();
         } catch (err) {
             toast.error(err instanceof Error ? err.message : 'Failed to drain node');
         } finally {
             setAdmissionBusy(false);
         }
-    }, [admissionBusy, loadAll]);
+    }, [admissionBusy, startSilentReload]);
 
     const handleResume = useCallback(async () => {
         if (admissionBusy) {
@@ -240,20 +245,20 @@ export default function Host() {
             } else {
                 toast.info('Node is already accepting jobs');
             }
-            void loadAll({ silent: true });
+            startSilentReload();
         } catch (err) {
             toast.error(err instanceof Error ? err.message : 'Failed to resume node admission');
         } finally {
             setAdmissionBusy(false);
         }
-    }, [admissionBusy, loadAll]);
+    }, [admissionBusy, startSilentReload]);
 
     const handlePruned = useCallback(
         (result: CachePruneResponse) => {
             setLastPruneResult(result);
-            void loadAll({ silent: true });
+            startSilentReload();
         },
-        [loadAll],
+        [startSilentReload],
     );
 
     const commandActions = useMemo<CommandAction[]>(() => {

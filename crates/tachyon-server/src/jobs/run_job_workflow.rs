@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::container::Inject;
@@ -213,25 +214,41 @@ impl RunJobWorkflow {
             },
             runner_config,
             docker_config,
+            &app_config.app.base_path,
         )
         .await;
 
         let elapsed_ms = i64::try_from(started_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let final_status = match execution.status {
-            WorkflowJobStatus::Cancelled => "cancelled",
-            WorkflowJobStatus::Failed => "failed",
-            _ => "completed",
-        };
-        let final_conclusion = conclusion_label(execution.conclusion);
-        let outcome = finalize_leased_job(&leased, execution, elapsed_ms, fencer, runtime).await?;
-        if let Some(log_service) = logs {
-            log_service.complete_job(leased.job.id, final_status, Some(final_conclusion));
-        }
+        let fallback_status = execution.status;
+        let fallback_conclusion = execution.conclusion;
+        match finalize_leased_job(&leased, execution, elapsed_ms, fencer, runtime).await {
+            Ok(outcome) => {
+                if let Some(log_service) = logs {
+                    let final_status = workflow_status_label(outcome.committed_status);
+                    let final_conclusion = outcome.committed_conclusion.map(conclusion_label);
+                    log_service.complete_job(leased.job.id, final_status, final_conclusion);
+                }
 
-        Ok(match outcome.non_retryable_error {
-            Some(fatal_error) => WorkflowDisposition::FailPermanent(fatal_error),
-            None => WorkflowDisposition::Settled,
-        })
+                Ok(match outcome.non_retryable_error {
+                    Some(fatal_error) => WorkflowDisposition::FailPermanent(fatal_error),
+                    None => WorkflowDisposition::Settled,
+                })
+            }
+            Err(err) => {
+                // Ensure in-process lease and log state are never leaked when DB finalization fails.
+                if fencer.release_lease_if_matches(leased.slot_id, &leased.fencing_token) {
+                    runtime.slot_notifier().notify_slot_released();
+                }
+                if let Some(log_service) = logs {
+                    log_service.complete_job(
+                        leased.job.id,
+                        workflow_status_label(fallback_status),
+                        Some(conclusion_label(fallback_conclusion)),
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -352,7 +369,7 @@ async fn try_acquire_slot_lease(
         let Some(mut job) = WorkflowJob::find(workflow_job_id).await? else {
             return Ok(LeaseAttempt::SkipTerminal);
         };
-        if job.status.is_terminal() {
+        if job.status.is_terminal() || (job.status == WorkflowJobStatus::InProgress && job.runner_slot_id.is_some()) {
             return Ok(LeaseAttempt::SkipTerminal);
         }
 
@@ -472,6 +489,7 @@ async fn execute_leased_job(
     services: WorkflowServices<'_>,
     runner_config: &RunnerConfig,
     docker_config: &DockerConfig,
+    base_path: &Path,
 ) -> ExecutionOutcome {
     let WorkflowServices {
         broker,
@@ -612,6 +630,7 @@ async fn execute_leased_job(
         &jit_config.encoded_jit_config,
         remaining,
         docker_config,
+        base_path,
         runtime,
     ) {
         Ok(built) => built,
@@ -672,6 +691,16 @@ async fn execute_leased_job(
 
 struct FinalizeResult {
     non_retryable_error: Option<String>,
+    committed_status: WorkflowJobStatus,
+    committed_conclusion: Option<WorkflowJobConclusion>,
+}
+
+const fn workflow_status_label(status: WorkflowJobStatus) -> &'static str {
+    match status {
+        WorkflowJobStatus::Cancelled => "cancelled",
+        WorkflowJobStatus::Failed => "failed",
+        _ => "completed",
+    }
 }
 
 async fn finalize_leased_job(
@@ -689,47 +718,52 @@ async fn finalize_leased_job(
     let target_conclusion = execution.conclusion;
     let reason = execution.reason.clone();
 
-    let (committed_event, slot_released) = write_transaction_with_attempts(DB_TX_ATTEMPTS, async move |_| {
-        let now = laravel::now().timestamp();
-        let mut committed_event = None;
+    let (committed_event, committed_status, committed_conclusion, slot_released) =
+        write_transaction_with_attempts(DB_TX_ATTEMPTS, async move |_| {
+            let now = laravel::now().timestamp();
+            let mut committed_event = None;
+            let mut committed_status = target_status;
+            let mut committed_conclusion = Some(target_conclusion);
 
-        if let Some(mut job) = WorkflowJob::find(job_id).await? {
-            let status = if target_status.rank() > job.status.rank() {
-                target_status
-            } else {
-                job.status
-            };
-            let conclusion = job.conclusion.or(Some(target_conclusion));
-            let completed_at = job.completed_at.or(Some(now));
-            let duration_ms = job
-                .duration_ms
-                .or_else(|| Some(compute_duration_ms(job.started_at, completed_at, elapsed_ms)));
+            if let Some(mut job) = WorkflowJob::find(job_id).await? {
+                let status = if target_status.rank() > job.status.rank() {
+                    target_status
+                } else {
+                    job.status
+                };
+                let conclusion = job.conclusion.or(Some(target_conclusion));
+                let completed_at = job.completed_at.or(Some(now));
+                let duration_ms = job
+                    .duration_ms
+                    .or_else(|| Some(compute_duration_ms(job.started_at, completed_at, elapsed_ms)));
 
-            update!(job {
-                status: status,
-                conclusion: conclusion,
-                completed_at: completed_at,
-                duration_ms: duration_ms,
-            })
+                update!(job {
+                    status: status,
+                    conclusion: conclusion,
+                    completed_at: completed_at,
+                    duration_ms: duration_ms,
+                })
+                .await?;
+
+                committed_status = status;
+                committed_conclusion = conclusion;
+                committed_event =
+                    record_dedup_job_event(job.id, PendingJobEvent::job_completed(&job, reason.as_deref())).await?;
+            }
+
+            // Fenced slot release: only reset to idle if our fencing_token still owns this slot.
+            let idle = RunnerSlotStatus::Idle;
+            let updated = db::query!(
+                "UPDATE runner_slots \
+                 SET status = {idle}, fencing_token = NULL, updated_at = {now} \
+                 WHERE id = {slot_id} AND fencing_token = {fencing_token_str}"
+            )
+            .update()
             .await?;
 
-            committed_event =
-                record_dedup_job_event(job.id, PendingJobEvent::job_completed(&job, reason.as_deref())).await?;
-        }
-
-        // Fenced slot release: only reset to idle if our fencing_token still owns this slot.
-        let idle = RunnerSlotStatus::Idle;
-        let updated = db::query!(
-            "UPDATE runner_slots \
-             SET status = {idle}, fencing_token = NULL, updated_at = {now} \
-             WHERE id = {slot_id} AND fencing_token = {fencing_token_str}"
-        )
-        .update()
+            Ok((committed_event, committed_status, committed_conclusion, updated > 0))
+        })
         .await?;
-
-        Ok((committed_event, updated > 0))
-    })
-    .await?;
 
     // Only after commit: release in-process fence, fan out SSE event, and wake slot waiters.
     let in_process_released = fencer.release_lease_if_matches(leased.slot_id, &leased.fencing_token);
@@ -742,6 +776,8 @@ async fn finalize_leased_job(
 
     Ok(FinalizeResult {
         non_retryable_error: execution.non_retryable_error,
+        committed_status,
+        committed_conclusion,
     })
 }
 
@@ -843,6 +879,7 @@ fn build_container_spec(
     encoded_jit_config: &SecretString,
     remaining_timeout: Duration,
     docker_config: &DockerConfig,
+    base_path: &Path,
     runtime: &DaemonRuntime,
 ) -> Result<(ContainerSpec, Vec<String>), String> {
     let image = NonEmptyString::parse(&docker_config.normalized_runner_image())
@@ -854,7 +891,7 @@ fn build_container_spec(
     }
 
     let warm_caches = WarmCacheLayout::new(
-        docker_config.warm_cache_root_path(),
+        docker_config.warm_cache_root_path(base_path),
         TargetPlatform::new(&leased.node.os, &leased.node.arch),
     );
     let local_slots = u32::try_from(leased.node.max_slots.max(1)).unwrap_or(1);

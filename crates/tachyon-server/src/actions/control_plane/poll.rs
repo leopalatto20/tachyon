@@ -1,6 +1,6 @@
 //! List-Watch blocking query over `job_events` (`id > since`) for the latest run attempts in scope.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tachyon_shared::{PollEvent, PollResponse, PollSummary, RunJobCounts};
@@ -153,11 +153,12 @@ impl Snapshot {
         let done = self.is_done();
         let failed = any_failed(&self.jobs);
         let cursor = self.events.last().map_or(self.since, |event| event.id);
+        let jobs_by_id: HashMap<i64, &WorkflowJob> = self.jobs.iter().map(|job| (job.id, job)).collect();
         let events = self
             .events
             .iter()
             .filter_map(|event| {
-                let job = self.jobs.iter().find(|job| job.id == event.workflow_job_id)?;
+                let job = jobs_by_id.get(&event.workflow_job_id)?;
                 Some(poll_event(event, job))
             })
             .collect();

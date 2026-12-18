@@ -156,8 +156,14 @@ export default function Runs() {
         return () => controller.abort();
     }, [reloadToken]);
 
+    const loadMoreControllerRef = useRef<AbortController | null>(null);
+
     // Load runs whenever server-side filters or reloadToken change
     useEffect(() => {
+        loadMoreControllerRef.current?.abort();
+        loadMoreControllerRef.current = null;
+        setLoadingMore(false);
+
         const controller = new AbortController();
         setLoading(true);
         setError(null);
@@ -185,7 +191,11 @@ export default function Runs() {
                 setLoading(false);
             });
 
-        return () => controller.abort();
+        return () => {
+            controller.abort();
+            loadMoreControllerRef.current?.abort();
+            loadMoreControllerRef.current = null;
+        };
     }, [repoFilter, branchFilter, shaFilter, reloadToken]);
 
     const handleRefresh = useCallback(() => {
@@ -195,6 +205,10 @@ export default function Runs() {
 
     const handleLoadMore = useCallback(async () => {
         if (!nextCursor || loadingMore) return;
+        loadMoreControllerRef.current?.abort();
+        const controller = new AbortController();
+        loadMoreControllerRef.current = controller;
+
         setLoadingMore(true);
         setError(null);
 
@@ -208,14 +222,19 @@ export default function Runs() {
                 sha: trimmedSha || undefined,
                 cursor: nextCursor,
                 limit: PAGE_LIMIT,
+                signal: controller.signal,
             });
+            if (controller.signal.aborted) return;
             setRuns((prev) => mergeUniqueRuns(prev, response.runs));
             setNextCursor(response.next_cursor);
             setNowMs(Date.now());
         } catch (err: unknown) {
+            if (controller.signal.aborted) return;
             setError(err instanceof Error ? err.message : 'Failed to load more workflow runs');
         } finally {
-            setLoadingMore(false);
+            if (!controller.signal.aborted) {
+                setLoadingMore(false);
+            }
         }
     }, [nextCursor, loadingMore, repoFilter, branchFilter, shaFilter]);
 

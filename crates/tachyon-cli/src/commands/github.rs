@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use tachyon_shared::{
@@ -149,6 +149,12 @@ async fn run_login(
     style: OutputStyle,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
+    if args.manual && (args.callback_code.is_some() || args.callback_state.is_some()) {
+        return Err(CliError::Usage(
+            "`--manual` cannot be combined with `--callback-code` or `--callback-state`".to_owned(),
+        ));
+    }
+
     if args.callback_code.is_some() || args.callback_state.is_some() {
         let code = args
             .callback_code
@@ -187,7 +193,13 @@ async fn run_login(
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| CliError::Usage("`--webhook-secret` is required with `--manual`".to_owned()))?;
         let private_key_pem = match (args.private_key_file, args.private_key_pem) {
-            (Some(path), None) => fs::read_to_string(&path).map_err(|source| CliError::FileRead { path, source })?,
+            (Some(path), None) => {
+                let pem = fs::read_to_string(&path).map_err(|source| CliError::FileRead { path, source })?;
+                if pem.trim().is_empty() {
+                    return Err(CliError::Usage("`--private-key-file` must not be empty".to_owned()));
+                }
+                pem
+            }
             (None, Some(pem)) if !pem.trim().is_empty() => pem,
             (Some(_), Some(_)) => {
                 return Err(CliError::Usage(
@@ -242,9 +254,13 @@ async fn run_login(
 
     if let Some(launch_url) = manifest.launch_url.as_deref() {
         if env.is_ssh_session() && is_loopback_url(launch_url) {
+            let port = Url::parse(launch_url)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or(8000);
             writeln!(
                 out,
-                "  Note:          SSH session with a loopback Control Plane URL detected. Forward port 8000 (`ssh -L 8000:127.0.0.1:8000 <server>`) or connect via Tailscale Serve, then open the Launch URL in your browser (or use `tachyon github login --manual`)."
+                "  Note:          SSH session with a loopback Control Plane URL detected. Forward port {port} (`ssh -L {port}:127.0.0.1:{port} <server>`) or connect via Tailscale Serve, then open the Launch URL in your browser (or use `tachyon github login --manual`)."
             )?;
         } else if env.is_headless() {
             writeln!(
@@ -262,14 +278,14 @@ async fn run_login(
         }
     }
 
-    if !should_wait {
+    let Some(baseline) = baseline else {
         writeln!(
             out,
             "  Next Step:     open the Launch URL above (or run `tachyon github login --callback-code <CODE> --callback-state {}`)",
             manifest.state
         )?;
         return Ok(EXIT_SUCCESS);
-    }
+    };
 
     writeln!(
         out,
@@ -278,13 +294,9 @@ async fn run_login(
     )?;
     out.flush()?;
 
-    let Some(baseline) = baseline else {
-        return Ok(EXIT_SUCCESS);
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(args.wait);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.wait);
     loop {
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             writeln!(
                 out,
                 "Timed out waiting for GitHub App pairing. Finish in your browser or run `tachyon github login --callback-code <CODE> --callback-state {}`.",
@@ -293,7 +305,7 @@ async fn run_login(
             return Ok(EXIT_POLL_TIMEOUT);
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         tokio::time::sleep(LOGIN_POLL_INTERVAL.min(remaining)).await;
 
         let status: GithubAppStatusResponse = client.get_json("/api/v1/github/status", &[]).await?;

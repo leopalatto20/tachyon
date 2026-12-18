@@ -16,7 +16,7 @@ pub use fencing::{
 };
 pub use reaper::{
     OrphanReaper, OrphanReaperError, ReapReport, ReaperMode, ReaperOptions, reconcile_abandoned_db_state,
-    run_boot_reconciliation, spawn_periodic_reaper, stop_reaper_task,
+    run_boot_reconciliation,
 };
 pub use spec::{
     CONTAINER_CA_CERT_PATH, CONTAINER_DOCKER_SOCKET_PATH, ContainerExit, ContainerId, ContainerSpec, ContainerState,

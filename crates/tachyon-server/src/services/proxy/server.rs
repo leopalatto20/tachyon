@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body as AxumBody;
@@ -137,15 +138,17 @@ pub async fn serve_container_surface(
         let _ = stream.set_nodelay(true);
         let router = router.clone();
         let proxy = proxy.clone();
+        let tunnel_tracker = tracker.clone();
         let mut conn_shutdown_rx = shutdown_rx.clone();
 
         tracker.spawn(async move {
             let service = service_fn(move |req: Request<Incoming>| {
                 let router = router.clone();
                 let proxy = proxy.clone();
+                let tunnel_tracker = tunnel_tracker.clone();
                 async move {
                     let response = if req.method() == Method::CONNECT {
-                        handle_connect_request(req, proxy).await
+                        handle_connect_request(req, proxy, tunnel_tracker).await
                     } else {
                         forward_to_origin_router(req, peer_addr, router).await
                     };
@@ -217,7 +220,11 @@ async fn forward_to_origin_router(
     }
 }
 
-async fn handle_connect_request(req: Request<Incoming>, proxy: ContainerProxyState) -> Response<ProxyBody> {
+async fn handle_connect_request(
+    req: Request<Incoming>,
+    proxy: ContainerProxyState,
+    tunnel_tracker: TaskTracker,
+) -> Response<ProxyBody> {
     let claims = match authenticate_connect(req.headers(), &proxy.verifier) {
         Ok(claims) => claims,
         Err(response) => return response,
@@ -299,7 +306,7 @@ async fn handle_connect_request(req: Request<Incoming>, proxy: ContainerProxySta
             );
         };
 
-        tokio::spawn(async move {
+        tunnel_tracker.spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
                     if let Err(err) =
@@ -314,7 +321,7 @@ async fn handle_connect_request(req: Request<Incoming>, proxy: ContainerProxySta
             }
         });
     } else {
-        tokio::spawn(async move {
+        tunnel_tracker.spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
                     let mut client_io = TokioIo::new(upgraded);
@@ -486,18 +493,24 @@ impl UpstreamHttp1Pool {
     }
 }
 
+const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn handshake_upstream_http1(
     tcp: TcpStream,
     connector: &TlsConnector,
     server_name: ServerName<'static>,
 ) -> Result<client_http1::SendRequest<ProxyBody>, String> {
-    let tls_stream = connector
-        .connect(server_name, tcp)
+    let tls_stream = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
         .await
+        .map_err(|_| "upstream TLS handshake timed out".to_owned())?
         .map_err(|err| format!("upstream TLS handshake failed: {err}"))?;
-    let (sender, conn) = client_http1::handshake(TokioIo::new(tls_stream))
-        .await
-        .map_err(|err| format!("upstream HTTP/1.1 handshake failed: {err}"))?;
+    let (sender, conn) = tokio::time::timeout(
+        PROXY_HANDSHAKE_TIMEOUT,
+        client_http1::handshake(TokioIo::new(tls_stream)),
+    )
+    .await
+    .map_err(|_| "upstream HTTP/1.1 handshake timed out".to_owned())?
+    .map_err(|err| format!("upstream HTTP/1.1 handshake failed: {err}"))?;
 
     tokio::spawn(async move {
         if let Err(err) = conn.await {
@@ -518,9 +531,9 @@ async fn run_bumped_tunnel(
     proxy: ContainerProxyState,
 ) -> Result<(), String> {
     let acceptor = TlsAcceptor::from(server_cfg);
-    let client_tls = acceptor
-        .accept(TokioIo::new(upgraded))
+    let client_tls = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, acceptor.accept(TokioIo::new(upgraded)))
         .await
+        .map_err(|_| format!("client TLS handshake timed out for `{}`", target.host))?
         .map_err(|err| format!("client TLS handshake failed for `{}`: {err}", target.host))?;
 
     let upstream = Arc::new(

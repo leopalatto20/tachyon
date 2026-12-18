@@ -104,4 +104,6 @@ if [[ "${VERIFY}" -eq 1 && "${MULTI_ARCH}" -eq 0 && "${PUSH}" -eq 0 ]]; then
     "${REPO_ROOT}/docker/verify.sh" "${TAG}"
 elif [[ "${VERIFY}" -eq 1 && "${MULTI_ARCH}" -eq 1 ]]; then
     echo "==> Skipping local smoke test for --multi-arch build (run without --multi-arch to --load and verify on host arch)"
+elif [[ "${VERIFY}" -eq 1 && "${PUSH}" -eq 1 ]]; then
+    echo "==> Skipping local smoke test for --push build (run without --push to --load and verify locally)"
 fi

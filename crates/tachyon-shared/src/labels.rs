@@ -14,6 +14,10 @@ pub fn canonical_label(label: &str) -> String {
 /// Whether every requested job label is offered by the node or the repository (`job ⊆ node ∪ repo`).
 #[must_use]
 pub fn labels_satisfied(job_labels: &[String], node_labels: &[String], repo_labels: &[String]) -> bool {
+    if job_labels.is_empty() {
+        return true;
+    }
+
     let offered: HashSet<String> = node_labels
         .iter()
         .chain(repo_labels)

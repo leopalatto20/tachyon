@@ -84,9 +84,9 @@ pub async fn run(
             query.push(("fail_fast", "true".to_owned()));
         }
 
-        let response: PollResponse = client.get_json_long_poll("/api/v1/poll", &query).await?;
+        let mut response: PollResponse = client.get_json_long_poll("/api/v1/poll", &query).await?;
         cursor = response.cursor.max(cursor);
-        all_events.extend(response.events.iter().cloned());
+        all_events.extend(std::mem::take(&mut response.events));
 
         let should_stop =
             response.done || (args.fail_fast && response.failed) || args.wait == 0 || Instant::now() >= deadline;
@@ -118,7 +118,7 @@ fn render_poll_response(response: &PollResponse, style: OutputStyle, out: &mut i
             JobEventLevel::Error => style.tone("ERROR", Tone::Red),
             JobEventLevel::Warn => style.tone("WARN", Tone::Yellow),
             JobEventLevel::Info => style.tone("INFO", Tone::Cyan),
-            JobEventLevel::Debug => style.dim("DEBUG"),
+            JobEventLevel::Debug => style.tone("DEBUG", Tone::Dim),
         };
         let kind = event_kind_label(event.kind);
         writeln!(

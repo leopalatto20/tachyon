@@ -247,9 +247,13 @@ impl CacheStorage {
         let dir = self.resolve_staging_dir(storage_path)?;
         let final_path = self.resolve_blob_path(storage_path)?;
 
-        let candidate = [dir.join("assembled.part"), dir.join("single.part"), dir.join("v1.part")]
-            .into_iter()
-            .find(|path| path.is_file());
+        let mut candidate = None;
+        for path in [dir.join("assembled.part"), dir.join("single.part"), dir.join("v1.part")] {
+            if fs::metadata(&path).await.is_ok_and(|meta| meta.is_file()) {
+                candidate = Some(path);
+                break;
+            }
+        }
 
         let Some(staged_file) = candidate else {
             // Idempotency guard: if the final blob is already in place, report its size.
@@ -398,6 +402,12 @@ pub fn parse_block_list_xml(xml: &str) -> Result<Vec<String>, CacheStorageError>
             blocks.push(value.to_owned());
             rest = &rest[end_idx + close_tag.len()..];
         }
+    }
+
+    if blocks.is_empty() {
+        return Err(CacheStorageError::InvalidBlockList(
+            "block list contains no block entries".to_owned(),
+        ));
     }
 
     Ok(blocks)

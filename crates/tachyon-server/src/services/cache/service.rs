@@ -814,6 +814,9 @@ impl CacheService {
                         referenced_blob_names.insert(format!("{stem}.blob"));
                     }
                     CacheEntryStatus::Pending => {
+                        // Keep both the staging dir and the target blob name protected while
+                        // `finalize_entry` renames the staged blob before committing the DB row.
+                        referenced_blob_names.insert(format!("{stem}.blob"));
                         referenced_staging_stems.insert(stem);
                     }
                     CacheEntryStatus::Evicted => {}

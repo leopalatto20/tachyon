@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use laravel::config::Section;
 
+use crate::config::resolve_absolute_path;
 use crate::services::proxy::HostAllowlist;
 
 /// Default directory (relative to `app.base_path`) for persisting Tachyon's local proxy Root CA.
@@ -43,16 +44,10 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Resolve the on-disk CA directory relative to `base_path` when configured as a relative path.
+    /// Resolve the on-disk CA directory to an absolute path relative to `base_path` when configured as relative.
     #[must_use]
     pub fn ca_dir_path(&self, base_path: &Path) -> PathBuf {
-        let trimmed = self.ca_dir.trim();
-        let raw = if trimmed.is_empty() {
-            PathBuf::from(DEFAULT_PROXY_CA_DIR)
-        } else {
-            PathBuf::from(trimmed)
-        };
-        if raw.is_absolute() { raw } else { base_path.join(raw) }
+        resolve_absolute_path(Some(self.ca_dir.as_str()), DEFAULT_PROXY_CA_DIR, base_path)
     }
 
     /// Parse the configured `intercept_hosts` allowlist into normalized hostname patterns.

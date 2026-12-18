@@ -499,12 +499,19 @@ async fn advance_workflow_job(
 ) -> laravel::Result<WorkflowJob> {
     let advances = observation.status.rank() > existing.status.rank();
     let status = if advances { observation.status } else { existing.status };
-    let conclusion = existing
-        .conclusion
-        .or(if advances { observation.conclusion } else { None });
+    let conclusion = existing.conclusion.or(if status.is_terminal() {
+        observation.conclusion
+    } else {
+        None
+    });
     let queued_at = existing.queued_at.or(Some(observation.queued_at));
     let started_at = existing.started_at.or(observation.started_at);
     let completed_at = existing.completed_at.or(observation.completed_at);
+    let duration_ms = existing.duration_ms.or_else(|| {
+        started_at
+            .zip(completed_at)
+            .map(|(start, end)| end.as_millisecond().saturating_sub(start.as_millisecond()).max(0))
+    });
     let workflow_name = existing.workflow_name.clone().or_else(|| job.workflow_name.clone());
     let head_sha = existing.head_sha.clone().or_else(|| job.head_sha.clone());
     let head_branch = existing.head_branch.clone().or_else(|| job.head_branch.clone());
@@ -514,6 +521,7 @@ async fn advance_workflow_job(
         && queued_at == existing.queued_at
         && started_at == existing.started_at
         && completed_at == existing.completed_at
+        && duration_ms == existing.duration_ms
         && workflow_name == existing.workflow_name
         && head_sha == existing.head_sha
         && head_branch == existing.head_branch;
@@ -528,6 +536,7 @@ async fn advance_workflow_job(
         .queued_at(queued_at)
         .started_at(started_at)
         .completed_at(completed_at)
+        .duration_ms(duration_ms)
         .workflow_name(workflow_name)
         .head_sha(head_sha)
         .head_branch(head_branch)

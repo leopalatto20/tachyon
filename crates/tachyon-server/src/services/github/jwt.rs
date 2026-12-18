@@ -109,7 +109,7 @@ enum PemFormat {
 
 fn parse_rsa_key_pair(pem: &str) -> Result<KeyPair, JwtError> {
     let (format, body) = extract_pem_body(pem)?;
-    let compact: String = body.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+    let compact = Zeroizing::new(body.chars().filter(|ch| !ch.is_ascii_whitespace()).collect::<String>());
     let der = Zeroizing::new(STANDARD.decode(compact.as_bytes()).map_err(|_| JwtError::InvalidPem)?);
 
     match format {

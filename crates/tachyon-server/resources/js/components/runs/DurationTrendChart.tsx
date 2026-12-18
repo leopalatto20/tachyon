@@ -138,10 +138,23 @@ export function DurationTrendChart({ runs, p50Ms, p95Ms, onSelectRun }: Duration
                             data-tone={point.tone}
                             className={
                                 onSelectRun
-                                    ? 'cursor-pointer transition-opacity duration-120 hover:opacity-100'
+                                    ? 'cursor-pointer transition-opacity duration-120 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-accent'
                                     : undefined
                             }
+                            role={onSelectRun ? 'button' : undefined}
+                            tabIndex={onSelectRun ? 0 : undefined}
+                            aria-label={onSelectRun ? point.tooltip : undefined}
                             onClick={onSelectRun ? () => onSelectRun(point.run) : undefined}
+                            onKeyDown={
+                                onSelectRun
+                                    ? (event) => {
+                                          if (event.key === 'Enter' || event.key === ' ') {
+                                              event.preventDefault();
+                                              onSelectRun(point.run);
+                                          }
+                                      }
+                                    : undefined
+                            }
                         >
                             <title>{point.tooltip}</title>
                         </rect>

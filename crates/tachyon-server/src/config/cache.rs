@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use laravel::config::Section;
 
+use crate::config::resolve_absolute_path;
 use crate::support::trim_non_empty;
 
 /// Default directory (relative to `app.base_path`) for local NVMe cache blobs and staging files.
@@ -60,11 +61,10 @@ pub struct CacheConfig {
 }
 
 impl CacheConfig {
-    /// Resolve the cache root directory relative to `base_path` when configured as a relative path.
+    /// Resolve the cache root directory to an absolute path relative to `base_path` when configured as relative.
     #[must_use]
     pub fn cache_dir_path(&self, base_path: &Path) -> PathBuf {
-        let raw = PathBuf::from(trim_non_empty(Some(self.cache_dir.as_str())).unwrap_or(DEFAULT_CACHE_DIR));
-        if raw.is_absolute() { raw } else { base_path.join(raw) }
+        resolve_absolute_path(Some(self.cache_dir.as_str()), DEFAULT_CACHE_DIR, base_path)
     }
 
     /// Directory containing finalized committed blob files (`<cache_dir>/blobs`).

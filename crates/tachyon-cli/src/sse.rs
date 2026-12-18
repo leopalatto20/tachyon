@@ -25,42 +25,25 @@ impl SseParser {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
+        let mut pos = 0;
 
-        while let Some(newline_pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            let mut raw_line: Vec<u8> = self.buffer.drain(..=newline_pos).collect();
-            // Strip trailing '\n' and optional '\r'.
-            if raw_line.last() == Some(&b'\n') {
-                raw_line.pop();
+        while let Some(rel_newline) = self.buffer[pos..].iter().position(|&b| b == b'\n') {
+            let newline_pos = pos + rel_newline;
+            let mut line_end = newline_pos;
+            if line_end > pos && self.buffer[line_end - 1] == b'\r' {
+                line_end -= 1;
             }
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-
-            let line = String::from_utf8_lossy(&raw_line);
+            let line = String::from_utf8_lossy(&self.buffer[pos..line_end]).into_owned();
+            pos = newline_pos + 1;
             if let Some(event) = self.process_line(&line) {
                 events.push(event);
             }
         }
 
-        events
-    }
+        if pos > 0 {
+            self.buffer.drain(..pos);
+        }
 
-    /// Flush any remaining buffered line/event when the stream reaches EOF.
-    pub fn finish(&mut self) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-        if !self.buffer.is_empty() {
-            let mut raw_line = std::mem::take(&mut self.buffer);
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-            let line = String::from_utf8_lossy(&raw_line);
-            if let Some(event) = self.process_line(&line) {
-                events.push(event);
-            }
-        }
-        if let Some(event) = self.dispatch_event() {
-            events.push(event);
-        }
         events
     }
 

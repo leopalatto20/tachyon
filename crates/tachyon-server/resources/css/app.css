@@ -18,8 +18,6 @@
 
     /* Motion */
     --ease-ui: cubic-bezier(0.4, 0, 0.2, 1);
-    --duration-hover: 120ms;
-    --duration-state: 150ms;
 
     /* Semantic Color Aliases (bound to theme variables below) */
     --color-ground: var(--t-ground);
