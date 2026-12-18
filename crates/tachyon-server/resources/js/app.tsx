@@ -1,8 +1,11 @@
 import '../css/app.css';
 import { createInertiaApp, router } from '@inertiajs/react';
 
+import AppShell from './layouts/AppShell';
+
 void createInertiaApp({
     serverHead: true,
+    layout: (name) => (name === 'Error' ? undefined : AppShell),
     progress: {
         color: '#10b981',
     },
