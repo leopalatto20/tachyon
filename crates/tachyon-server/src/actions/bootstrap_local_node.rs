@@ -7,7 +7,11 @@ use laravel::model::{create, update};
 
 use crate::config::runner::RunnerConfig;
 use crate::models::{RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus};
-use crate::support::trim_non_empty;
+use crate::support::{canonical_label, trim_non_empty};
+
+/// Ephemeral Docker runner containers always execute Linux workloads regardless of the host OS
+/// (e.g., Docker Desktop, OrbStack, or Colima on macOS).
+pub const RUNNER_CONTAINER_OS: &str = "linux";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostHardware {
@@ -80,11 +84,13 @@ pub async fn bootstrap_local_node_with(options: &BootstrapOptions) -> laravel::R
     let node_name = trim_non_empty(options.node_name.as_deref())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| hardware.hostname.clone());
+    let runner_os = RUNNER_CONTAINER_OS;
+    let runner_arch = canonical_label(&hardware.arch);
     let labels = vec![
         "self-hosted".to_string(),
         "tachyon".to_string(),
-        hardware.os.clone(),
-        hardware.arch.clone(),
+        runner_os.to_string(),
+        runner_arch,
     ];
 
     db::transaction(async |_| {
@@ -111,7 +117,7 @@ pub async fn bootstrap_local_node_with(options: &BootstrapOptions) -> laravel::R
                     hostname: &hardware.hostname,
                     is_local: true,
                     status: RunnerNodeStatus::Online,
-                    os: &hardware.os,
+                    os: runner_os,
                     arch: &hardware.arch,
                     cpu_cores: hardware.cpu_cores,
                     total_memory_bytes: hardware.total_memory_bytes,
@@ -129,7 +135,7 @@ pub async fn bootstrap_local_node_with(options: &BootstrapOptions) -> laravel::R
                     hostname: &hardware.hostname,
                     is_local: true,
                     status: RunnerNodeStatus::Online,
-                    os: &hardware.os,
+                    os: runner_os,
                     arch: &hardware.arch,
                     cpu_cores: hardware.cpu_cores,
                     total_memory_bytes: hardware.total_memory_bytes,

@@ -27,4 +27,4 @@ Preconditions: Launch an isolated instance with `--dev-bypass` so loopback `GET 
 ## Gotchas
 
 - `tachyon repo doctor` intentionally falls back to `offline_fallback` if `GET /api/v1/host/status` returns `401` (for example, if the server was launched without `--dev-bypass`). Always pass `--dev-bypass` when proving `doctor-live-host`.
-- On macOS development hosts, the bootstrapped local node reports `os: "macos"`, so `ubuntu-latest` is classified as `incompatible_runner_os` (`warning_only`) under `doctor-live-host` while `macos-latest` is `safe`. Pass `--labels self-hosted,tachyon,linux` when verifying Linux runner rewrites on a macOS host.
+- Because Tachyon executes jobs inside ephemeral Linux Docker containers even on macOS hosts, the bootstrapped local node reports `os: "linux"` and `labels: ["self-hosted", "tachyon", "linux", "<arch>"]` (`arm64` / `x64`), so `ubuntu-latest` is classified as `safe` under `doctor-live-host`.

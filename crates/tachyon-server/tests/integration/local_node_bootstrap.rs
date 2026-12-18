@@ -1,5 +1,6 @@
 use app::actions::{BootstrapOptions, bootstrap_local_node_with};
 use app::models::{RunnerNode, RunnerNodeStatus, RunnerSlot, RunnerSlotStatus};
+use app::support::canonical_label;
 use laravel::model::update;
 use laravel::testing::prelude::*;
 
@@ -15,8 +16,17 @@ async fn server_boot_automatically_bootstraps_local_node_and_slots(_app: Applica
     let node = &local_nodes[0];
     assert_eq!(node.node_key, "local");
     assert_eq!(node.status, RunnerNodeStatus::Online);
-    assert_eq!(node.os, std::env::consts::OS);
+    assert_eq!(node.os, "linux");
     assert_eq!(node.arch, std::env::consts::ARCH);
+    assert_eq!(
+        node.labels_json.0,
+        vec![
+            "self-hosted".to_string(),
+            "tachyon".to_string(),
+            "linux".to_string(),
+            canonical_label(std::env::consts::ARCH),
+        ]
+    );
     assert!(node.cpu_cores >= 1);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(node.total_memory_bytes > 0);
