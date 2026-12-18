@@ -1,12 +1,19 @@
 # Tachyon Documentation
 
-Welcome to the Tachyon documentation hub.
+Welcome to the Tachyon documentation hub. For a quick overview and 5-step local launch, start at the [project README](../README.md).
 
-## Guides & References
+## User Guides
 
-- **[Project Overview & Quick Start](../README.md)** — What Tachyon is, architecture overview, trust-zone surfaces, transparent NVMe `actions/cache`, live SSE logs, quick start, dual-audience CLI (`repo doctor`, `poll`, `logs`, `runs`, `host`, `cache`), REST API reference, and configuration.
-- **[`tachyon-server` Guide](../crates/tachyon-server/README.md)** — Server daemon, HTTP trust-zone surfaces, HTTPS `CONNECT` proxy, NVMe `actions/cache` server, live SSE log pipeline, host telemetry, Docker driver, and local development.
-- **[Workspace & Engineering Guide](../AGENTS.md)** — Workspace map, mechanically enforced golden paths, and verification commands.
+- **[Installation & Setup Guide](installation.md)** — Prerequisites, building binaries and Web UI assets, runner image verification, Tailscale Serve & Funnel networking, GitHub App pairing, `repo doctor` workflow migration, and production `systemd` deployment.
+- **[Web Control Plane UI](web-ui.md)** — Live Run Board with virtualized SSE log inspector and per-slot telemetry, Run History & Speed Analytics, Repositories & GitHub App Pairing, Host & NVMe Cache Console, keyboard shortcuts, and `⌘K` Command Palette.
+- **[Configuration Reference](configuration.md)** — Complete `tachyon-server` environment variables, `APP_KEY` cryptography, SQLite/PostgreSQL setup, `tachyon` CLI host resolution, and production hardening checklist.
+
+## Reference
+
+- **[CLI & REST API Reference](cli-and-api.md)** — Dual-audience `tachyon` CLI commands (`connect`, `github`, `repo`, `poll`, `runs`, `logs`, `host`, `cache`), `repo doctor` codemod, Control Plane `/api/v1/*` endpoints, and Webhook/Container Ingress surfaces.
+- **[Architecture](architecture.md)** — System diagram, three isolated HTTP trust zones, core subsystems, 3-crate workspace layout, and Rust/frontend verification gates.
+- **[`tachyon-server` Guide](../crates/tachyon-server/README.md)** — Server crate internals, HTTP trust-zone surfaces, HTTPS `CONNECT` proxy, NVMe `actions/cache` server, live SSE log pipeline, Docker driver, and local development.
+- **[Workspace & Engineering Guide](../AGENTS.md)** — Workspace map, mechanically enforced golden paths, and non-negotiable engineering rules.
 
 ## Architecture Decision Records (ADRs)
 
