@@ -209,29 +209,45 @@ Tachyon enforces security through **three isolated HTTP trust zones**:
 
 ### Expose Webhook Ingress (`127.0.0.1:8001`) over Public HTTPS
 
-GitHub needs an HTTPS URL to deliver `workflow_job` webhooks (and during Manifest pairing, to redirect your browser back to Tachyon).
+GitHub needs a public HTTPS URL to deliver `workflow_job` webhooks.
 
 - **Option A — Tailscale Funnel (recommended):**
 
+  If you also plan to run `tailscale serve` for the Control Plane on this same machine, bind Funnel to a **separate Funnel-supported HTTPS port** (`8443` or `10000`) so it does not collide with Serve on port `443`:
+
   ```bash
-  tailscale funnel --bg 8001
+  # Recommended when running alongside `tailscale serve` on :443:
+  tailscale funnel --bg --https=8443 http://127.0.0.1:8001
   ```
 
-  Your public webhook URL will be `https://<your-node>.<your-tailnet>.ts.net/webhooks/github` (or `https://<your-node>.<your-tailnet>.ts.net:<funnel-port>/webhooks/github` if you share the hostname across multiple Serve/Funnel ports).
+  Your public webhook URL will be `https://<your-node>.<your-tailnet>.ts.net:8443/webhooks/github`.
+
+  *(If you are only using Tachyon locally on `http://127.0.0.1:8000` with `TACHYON_TAILSCALE_DEV_BYPASS=true` and do not need `tailscale serve`, you can omit `--https=8443` and run `tailscale funnel --bg 8001` on port `443` instead.)*
 
 - **Option B — Reverse Proxy (Caddy / Nginx):**
 
   Point a public HTTPS endpoint (for example `https://hooks.ci.example.com`) at `http://127.0.0.1:8001`, forwarding **only** `POST /webhooks/github` and preserving the raw request body and `X-Hub-Signature-256` / `X-GitHub-*` headers.
 
-### Expose Control Plane (`127.0.0.1:8000`) Privately
+### Expose Control Plane (`127.0.0.1:8000`) Privately *(Optional for Local-Only Dev)*
+
+If you only access the Web UI and CLI from the same machine via `http://127.0.0.1:8000` (`TACHYON_TAILSCALE_DEV_BYPASS=true`), you can skip this step. To access Tachyon from other devices on your tailnet or enforce Tailscale IAP authentication:
 
 - **Option A — Tailscale Serve (tailnet-only HTTPS + IAP):**
 
   ```bash
-  tailscale serve --bg 8000
+  tailscale serve --bg --https=443 http://127.0.0.1:8000
   ```
 
-  Tailscale Serve restricts access to your tailnet ACLs and injects the `Tailscale-User-Login` header verified against `TACHYON_TAILSCALE_ALLOWED_LOGINS`. Note that if you run both `tailscale serve` (port `8000`) and `tailscale funnel` (port `8001`) on the same machine, bind them on distinct HTTPS ports (for example `--https=443` for Serve and `--https=8443` for Funnel) so public Funnel traffic never routes to the Control Plane.
+  Tailscale Serve restricts access to your tailnet ACLs and injects the `Tailscale-User-Login` header verified against `TACHYON_TAILSCALE_ALLOWED_LOGINS`. Verify both listeners are active without overriding each other:
+
+  ```bash
+  tailscale serve status
+  ```
+
+  You should see `:443` proxying `http://127.0.0.1:8000` (tailnet only) and `:8443` proxying `http://127.0.0.1:8001` (Funnel on).
+
+  > [!WARNING]
+  > Running both `tailscale funnel --bg 8001` and `tailscale serve --bg 8000` without distinct `--https=` ports causes the second command to overwrite port `443` and disable Funnel.
 
 - **Option B — SSH Port Forwarding (single operator / headless dev):**
 
