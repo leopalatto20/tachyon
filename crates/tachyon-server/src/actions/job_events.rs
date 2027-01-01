@@ -113,6 +113,30 @@ impl PendingJobEvent {
     }
 
     #[must_use]
+    pub fn job_queued(job: &WorkflowJob) -> Self {
+        Self {
+            event_type: JobEventType::JobQueued,
+            level: JobEventLevel::Info,
+            message: format!("Job `{}` queued", job.job_name),
+            payload: json!({ "github_job_id": job.github_job_id, "labels": job.labels_json.0 }),
+            occurred_at: job.queued_at.unwrap_or_else(|| laravel::now().timestamp()),
+            dedup_key: "job_queued".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn job_started(job: &WorkflowJob, runner_name: Option<&str>, started_at: Timestamp) -> Self {
+        Self {
+            event_type: JobEventType::JobStarted,
+            level: JobEventLevel::Info,
+            message: format!("Job `{}` started", job.job_name),
+            payload: json!({ "github_job_id": job.github_job_id, "runner_name": runner_name }),
+            occurred_at: started_at,
+            dedup_key: "job_started".to_owned(),
+        }
+    }
+
+    #[must_use]
     pub fn job_completed(job: &WorkflowJob, reason: Option<&str>) -> Self {
         let conclusion = job.conclusion.map(conclusion_label).unwrap_or("unknown");
         let level = match job.conclusion {

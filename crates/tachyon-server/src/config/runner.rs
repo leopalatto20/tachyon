@@ -2,21 +2,6 @@ use std::time::Duration;
 
 use laravel::config::Section;
 
-/// Default maximum job execution deadline when `repositories.timeout_seconds` is unset or non-positive (60 minutes).
-pub const DEFAULT_JOB_TIMEOUT_SECONDS: u64 = 3600;
-
-/// Default base backoff (in milliseconds) when releasing a job whose slot or repo concurrency is busy.
-pub const DEFAULT_SLOT_BUSY_BACKOFF_BASE_MS: u64 = 1000;
-
-/// Default maximum capped backoff (in milliseconds) when releasing a busy job.
-pub const DEFAULT_SLOT_BUSY_BACKOFF_MAX_MS: u64 = 10_000;
-
-/// Default embedded queue worker poll interval (in milliseconds) when idle.
-pub const DEFAULT_WORKER_POLL_INTERVAL_MS: u64 = 500;
-
-/// Default DB cancellation fallback poll interval (in milliseconds) for standalone `queue:work`.
-pub const DEFAULT_STANDALONE_CANCEL_POLL_MS: u64 = 2000;
-
 #[derive(Clone, Debug, Section)]
 pub struct RunnerConfig {
     /// Stable unique identifier for the local runner node row.

@@ -15,11 +15,10 @@ use thiserror::Error;
 use crate::actions::installations::{
     InstallationSnapshot, account_type_from_github, parse_github_timestamp, suspend_installation, upsert_installation,
 };
-use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
+use crate::actions::job_events::{PendingJobEvent, conclusion_label, record_dedup_job_event};
 use crate::jobs::RunJobWorkflow;
 use crate::models::{
-    GithubInstallation, JobEventLevel, JobEventType, Repository, RunnerNode, RunnerNodeStatus, WorkflowJob,
-    WorkflowJobConclusion, WorkflowJobStatus,
+    GithubInstallation, Repository, RunnerNode, RunnerNodeStatus, WorkflowJob, WorkflowJobConclusion, WorkflowJobStatus,
 };
 use crate::services::github::GitHubCredentialBroker;
 use crate::services::{DaemonRuntime, JobCancellationRegistry, JobEventBroadcaster, JobEventNotification, LogService};
@@ -384,7 +383,7 @@ async fn project_workflow_job(
         None => {
             let created = insert_workflow_job(repository.id, job, observation).await?;
             if created.status == WorkflowJobStatus::Queued {
-                if let Some(event) = record_event(&created, NewEvent::job_queued(&created)).await? {
+                if let Some(event) = record_dedup_job_event(created.id, PendingJobEvent::job_queued(&created)).await? {
                     committed_events.push(event);
                 }
                 RunJobWorkflow {
@@ -399,13 +398,16 @@ async fn project_workflow_job(
 
     if observation.status.rank() >= WorkflowJobStatus::InProgress.rank() {
         if let Some(started_at) = workflow_job.started_at
-            && let Some(event) =
-                record_event(&workflow_job, NewEvent::job_started(&workflow_job, job, started_at)).await?
+            && let Some(event) = record_dedup_job_event(
+                workflow_job.id,
+                PendingJobEvent::job_started(&workflow_job, job.runner_name.as_deref(), started_at),
+            )
+            .await?
         {
             committed_events.push(event);
         }
         for step in &job.steps {
-            for event in NewEvent::for_step(step) {
+            for event in step_events(step) {
                 if let Some(committed) = record_dedup_job_event(workflow_job.id, event).await? {
                     committed_events.push(committed);
                 }
@@ -414,7 +416,8 @@ async fn project_workflow_job(
     }
 
     if observation.status.is_terminal()
-        && let Some(event) = record_event(&workflow_job, NewEvent::job_completed(&workflow_job)).await?
+        && let Some(event) =
+            record_dedup_job_event(workflow_job.id, PendingJobEvent::job_completed(&workflow_job, None)).await?
     {
         committed_events.push(event);
     }
@@ -544,105 +547,40 @@ async fn advance_workflow_job(
     Ok(existing)
 }
 
-struct NewEvent {
-    event_type: JobEventType,
-    level: JobEventLevel,
-    message: String,
-    payload: serde_json::Value,
-    occurred_at: Timestamp,
-    dedup_key: String,
-}
+fn step_events(step: &StepPayload) -> Vec<PendingJobEvent> {
+    let mut events = Vec::new();
+    let started_at = step.started_at.as_deref().and_then(parse_github_timestamp);
+    let completed_at = step.completed_at.as_deref().and_then(parse_github_timestamp);
+    let is_completed = step.status == "completed";
 
-impl NewEvent {
-    fn job_queued(job: &WorkflowJob) -> Self {
-        Self {
-            event_type: JobEventType::JobQueued,
-            level: JobEventLevel::Info,
-            message: format!("Job `{}` queued", job.job_name),
-            payload: json!({ "github_job_id": job.github_job_id, "labels": job.labels_json.0 }),
-            occurred_at: job.queued_at.unwrap_or_else(|| laravel::now().timestamp()),
-            dedup_key: "job_queued".to_owned(),
+    if let Some(started_at) = started_at.filter(|_| step.status == "in_progress" || is_completed) {
+        events.push(PendingJobEvent::step_started(step.number, &step.name, started_at));
+    }
+
+    if is_completed {
+        let conclusion = step.conclusion.as_deref().unwrap_or("unknown");
+        let occurred_at = completed_at
+            .or(started_at)
+            .unwrap_or_else(|| laravel::now().timestamp());
+        if matches!(conclusion, "failure" | "timed_out") {
+            events.push(PendingJobEvent::step_failed(
+                step.number,
+                &step.name,
+                conclusion,
+                Vec::new(),
+                occurred_at,
+            ));
+        } else {
+            events.push(PendingJobEvent::step_completed(
+                step.number,
+                &step.name,
+                conclusion,
+                occurred_at,
+            ));
         }
     }
 
-    fn job_started(job: &WorkflowJob, payload: &WorkflowJobPayload, started_at: Timestamp) -> Self {
-        Self {
-            event_type: JobEventType::JobStarted,
-            level: JobEventLevel::Info,
-            message: format!("Job `{}` started", job.job_name),
-            payload: json!({ "github_job_id": job.github_job_id, "runner_name": payload.runner_name }),
-            occurred_at: started_at,
-            dedup_key: "job_started".to_owned(),
-        }
-    }
-
-    fn job_completed(job: &WorkflowJob) -> Self {
-        let conclusion = job.conclusion.map(conclusion_label).unwrap_or("unknown");
-        let level = match job.conclusion {
-            Some(WorkflowJobConclusion::Failure | WorkflowJobConclusion::TimedOut) => JobEventLevel::Error,
-            Some(WorkflowJobConclusion::Cancelled) => JobEventLevel::Warn,
-            _ => JobEventLevel::Info,
-        };
-        Self {
-            event_type: JobEventType::JobCompleted,
-            level,
-            message: format!("Job `{}` completed ({conclusion})", job.job_name),
-            payload: json!({ "github_job_id": job.github_job_id, "status": job.status, "conclusion": job.conclusion }),
-            occurred_at: job.completed_at.unwrap_or_else(|| laravel::now().timestamp()),
-            dedup_key: "job_completed".to_owned(),
-        }
-    }
-
-    fn for_step(step: &StepPayload) -> Vec<PendingJobEvent> {
-        let mut events = Vec::new();
-        let started_at = step.started_at.as_deref().and_then(parse_github_timestamp);
-        let completed_at = step.completed_at.as_deref().and_then(parse_github_timestamp);
-        let is_completed = step.status == "completed";
-
-        if let Some(started_at) = started_at.filter(|_| step.status == "in_progress" || is_completed) {
-            events.push(PendingJobEvent::step_started(step.number, &step.name, started_at));
-        }
-
-        if is_completed {
-            let conclusion = step.conclusion.as_deref().unwrap_or("unknown");
-            let occurred_at = completed_at
-                .or(started_at)
-                .unwrap_or_else(|| laravel::now().timestamp());
-            if matches!(conclusion, "failure" | "timed_out") {
-                events.push(PendingJobEvent::step_failed(
-                    step.number,
-                    &step.name,
-                    conclusion,
-                    Vec::new(),
-                    occurred_at,
-                ));
-            } else {
-                events.push(PendingJobEvent::step_completed(
-                    step.number,
-                    &step.name,
-                    conclusion,
-                    occurred_at,
-                ));
-            }
-        }
-
-        events
-    }
-}
-
-async fn record_event(job: &WorkflowJob, event: NewEvent) -> laravel::Result<Option<JobEventNotification>> {
-    record_dedup_job_event(
-        job.id,
-        PendingJobEvent {
-            event_type: event.event_type,
-            level: event.level,
-            message: event.message,
-            payload: event.payload,
-            occurred_at: event.occurred_at,
-            dedup_key: event.dedup_key,
-        },
-    )
-    .await
+    events
 }
 
 fn parse_conclusion(raw: &str) -> Option<WorkflowJobConclusion> {
@@ -656,19 +594,6 @@ fn parse_conclusion(raw: &str) -> Option<WorkflowJobConclusion> {
         "action_required" => Some(WorkflowJobConclusion::ActionRequired),
         "stale" => Some(WorkflowJobConclusion::Stale),
         _ => None,
-    }
-}
-
-const fn conclusion_label(conclusion: WorkflowJobConclusion) -> &'static str {
-    match conclusion {
-        WorkflowJobConclusion::Success => "success",
-        WorkflowJobConclusion::Failure => "failure",
-        WorkflowJobConclusion::Cancelled => "cancelled",
-        WorkflowJobConclusion::TimedOut => "timed_out",
-        WorkflowJobConclusion::Skipped => "skipped",
-        WorkflowJobConclusion::Neutral => "neutral",
-        WorkflowJobConclusion::ActionRequired => "action_required",
-        WorkflowJobConclusion::Stale => "stale",
     }
 }
 
@@ -760,7 +685,6 @@ async fn ingest_installation(
                 .and_then(parse_github_timestamp)
                 .unwrap_or_else(|| laravel::now().timestamp());
             upsert_installation(installation.snapshot(Some(suspended_at)), broker).await?;
-            suspend_installation(GitHubInstallationId::new(installation.id), broker).await?;
         }
         "deleted" => {
             suspend_installation(GitHubInstallationId::new(installation.id), broker).await?;

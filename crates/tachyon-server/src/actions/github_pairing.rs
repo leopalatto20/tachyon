@@ -433,7 +433,11 @@ fn infer_scheme(forwarded_proto: Option<&str>, host: &str) -> &'static str {
         }
     }
 
-    let host_without_port = host.split(':').next().unwrap_or(host);
+    let host_without_port = if host.starts_with('[') {
+        host.find(']').map_or(host, |end| &host[..=end])
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
     if host_without_port.eq_ignore_ascii_case("localhost")
         || host_without_port == "127.0.0.1"
         || host_without_port == "[::1]"
@@ -462,4 +466,19 @@ fn sha256_hex(input: &str) -> String {
 
 fn map_upstream_error(err: GitHubError) -> PairingError {
     PairingError::Upstream(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_scheme;
+
+    #[test]
+    fn infer_scheme_recognizes_loopback_hosts_including_bracketed_ipv6() {
+        assert_eq!(infer_scheme(None, "localhost:8000"), "http");
+        assert_eq!(infer_scheme(None, "127.0.0.1:8000"), "http");
+        assert_eq!(infer_scheme(None, "[::1]"), "http");
+        assert_eq!(infer_scheme(None, "[::1]:8000"), "http");
+        assert_eq!(infer_scheme(None, "tachyon.tailnet.ts.net"), "https");
+        assert_eq!(infer_scheme(Some("https"), "[::1]:8000"), "https");
+    }
 }

@@ -46,12 +46,12 @@ Generate `APP_KEY` once with `cargo run -p tachyon-server -- key:generate` (whic
 | `APP_DEBUG` | `true` | Enables framework debug behavior in local environments. Set to `false` in production. |
 | `APP_URL` | `http://localhost:8000` | Public base URL for the Control Plane; also used as the fallback origin for `TACHYON_CORS_ALLOWED_ORIGINS` when unset. |
 | `PORT` | `8000` | TCP port for the Control Plane HTTP listener (`serve --port` overrides). |
+| `SERVER_SHUTDOWN_TIMEOUT` | `30` | Graceful shutdown timeout in seconds for the server and embedded daemon workers. |
 | `LOG_CHANNEL` | `stderr` | Framework log output channel. |
 | `LOG_LEVEL` | `info` | Minimum log/tracing filter level (`trace`, `debug`, `info`, `warn`, `error`). |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | *(unset)* | Optional OTLP trace ingestion URL (for example, Sentry OTLP traces endpoint). |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | *(unset)* | Optional HTTP headers sent with OTLP trace exports (for example, `"x-sentry-auth=..."`). |
 | `OTEL_SDK_DISABLED` | *(unset)* | Set to `true` to disable OpenTelemetry SDK initialization (used by hermetic test harnesses). |
-| `SENTRY_DSN` | *(unset)* | Optional Sentry DSN configured via `config/services.rs`. |
 | `INERTIA_SSR` | `false` | Enables or disables Inertia server-side rendering for the [Web UI](web-ui.md). |
 
 ---

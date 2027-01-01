@@ -117,7 +117,6 @@ async fn run_follow(
 
         let mut parser = SseParser::new();
         let mut stream_completed = false;
-        let mut received_progress = false;
         let mut read_error: Option<String> = None;
 
         loop {
@@ -131,7 +130,6 @@ async fn run_follow(
                         }
                     }
                     if last_seq != prev_seq {
-                        received_progress = true;
                         consecutive_failures = 0;
                     }
                     if stream_completed {
@@ -154,11 +152,7 @@ async fn run_follow(
             return Ok(());
         }
 
-        if !received_progress || read_error.is_some() {
-            consecutive_failures += 1;
-        } else {
-            consecutive_failures = 1;
-        }
+        consecutive_failures += 1;
 
         if consecutive_failures > MAX_SSE_RECONNECT_ATTEMPTS {
             let reason = read_error.unwrap_or_else(|| "stream closed before receiving `complete` event".to_owned());

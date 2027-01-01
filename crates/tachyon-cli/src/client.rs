@@ -22,28 +22,20 @@ pub const DEFAULT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(75);
 #[derive(Debug, Clone)]
 pub struct TachyonClient {
     server: ServerUrl,
-    rpc: reqwest::Client,
-    stream: reqwest::Client,
+    http: reqwest::Client,
 }
 
 impl TachyonClient {
     pub fn new(server: ServerUrl) -> Result<Self, CliError> {
         let user_agent = format!("tachyon-cli/{}", env!("CARGO_PKG_VERSION"));
-        let rpc = reqwest::Client::builder()
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_RPC_TIMEOUT)
-            .user_agent(&user_agent)
-            .build()
-            .map_err(CliError::HttpClient)?;
-
-        let stream = reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .read_timeout(DEFAULT_STREAM_READ_TIMEOUT)
             .user_agent(&user_agent)
             .build()
             .map_err(CliError::HttpClient)?;
 
-        Ok(Self { server, rpc, stream })
+        Ok(Self { server, http })
     }
 
     #[must_use]
@@ -54,8 +46,9 @@ impl TachyonClient {
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T, CliError> {
         let url = self.server.url_with_query(path, query)?;
         let response = self
-            .rpc
+            .http
             .get(&url)
+            .timeout(DEFAULT_RPC_TIMEOUT)
             .send()
             .await
             .map_err(|source| CliError::RequestFailed {
@@ -72,7 +65,7 @@ impl TachyonClient {
     ) -> Result<T, CliError> {
         let url = self.server.url_with_query(path, query)?;
         let response = self
-            .stream
+            .http
             .get(&url)
             .send()
             .await
@@ -90,8 +83,9 @@ impl TachyonClient {
     ) -> Result<Res, CliError> {
         let url = self.server.endpoint(path);
         let response = self
-            .rpc
+            .http
             .post(&url)
+            .timeout(DEFAULT_RPC_TIMEOUT)
             .json(body)
             .send()
             .await
@@ -105,8 +99,9 @@ impl TachyonClient {
     pub async fn post_empty<Res: DeserializeOwned>(&self, path: &str) -> Result<Res, CliError> {
         let url = self.server.endpoint(path);
         let response = self
-            .rpc
+            .http
             .post(&url)
+            .timeout(DEFAULT_RPC_TIMEOUT)
             .send()
             .await
             .map_err(|source| CliError::RequestFailed {
@@ -119,8 +114,9 @@ impl TachyonClient {
     pub async fn delete_no_content(&self, path: &str) -> Result<(), CliError> {
         let url = self.server.endpoint(path);
         let response = self
-            .rpc
+            .http
             .delete(&url)
+            .timeout(DEFAULT_RPC_TIMEOUT)
             .send()
             .await
             .map_err(|source| CliError::RequestFailed {
@@ -136,7 +132,7 @@ impl TachyonClient {
     pub async fn open_sse_stream(&self, path: &str, last_event_id: Option<u64>) -> Result<reqwest::Response, CliError> {
         let url = self.server.endpoint(path);
         let mut request = self
-            .stream
+            .http
             .get(&url)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if let Some(seq) = last_event_id {

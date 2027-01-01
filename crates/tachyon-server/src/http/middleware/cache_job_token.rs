@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::Json;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -12,7 +11,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tachyon_shared::{ApiErrorCode, ApiErrorResponse};
+use tachyon_shared::ApiErrorCode;
+
+use crate::http::api::ApiError;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -28,15 +29,11 @@ pub struct CacheJobClaims {
     pub expires_at_unix: i64,
 }
 
-/// Auth challenge mode for `CacheJobToken` header extraction & HTTP status mapping.
-///
-/// Decoupled so Container Ingress origin endpoints use `Origin` (`Authorization: Bearer` -> `401`)
-/// and future proxy endpoints (`T-09`) can reuse the exact same verifier with `Proxy`
-/// (`Proxy-Authorization: Bearer` -> `407`).
+/// Auth challenge mode for `CacheJobToken` origin header extraction & HTTP status mapping
+/// (`Authorization: Bearer` -> `401 Unauthorized`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheTokenAuthMode {
     Origin,
-    Proxy,
 }
 
 impl CacheTokenAuthMode {
@@ -44,7 +41,6 @@ impl CacheTokenAuthMode {
     pub const fn request_header(self) -> HeaderName {
         match self {
             Self::Origin => header::AUTHORIZATION,
-            Self::Proxy => header::PROXY_AUTHORIZATION,
         }
     }
 
@@ -52,7 +48,6 @@ impl CacheTokenAuthMode {
     pub const fn challenge_header(self) -> HeaderName {
         match self {
             Self::Origin => header::WWW_AUTHENTICATE,
-            Self::Proxy => header::PROXY_AUTHENTICATE,
         }
     }
 
@@ -60,7 +55,6 @@ impl CacheTokenAuthMode {
     pub const fn unauthenticated_status(self) -> StatusCode {
         match self {
             Self::Origin => StatusCode::UNAUTHORIZED,
-            Self::Proxy => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
         }
     }
 }
@@ -80,14 +74,12 @@ impl CacheJobTokenError {
     pub fn into_http_response(self, mode: CacheTokenAuthMode) -> Response {
         let message = match self {
             Self::SigningKeyUnavailable => {
-                return (
+                return ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(ApiErrorResponse::new(
-                        ApiErrorCode::Internal,
-                        "cache job token verifier is not configured",
-                    )),
+                    ApiErrorCode::Internal,
+                    "cache job token verifier is not configured",
                 )
-                    .into_response();
+                .into_response();
             }
             Self::MissingCredentials => "missing cache job token",
             Self::MalformedHeader => "malformed bearer authorization header",
@@ -95,12 +87,8 @@ impl CacheJobTokenError {
             Self::Expired => "cache job token has expired",
         };
 
-        let status = mode.unauthenticated_status();
-        let mut response = (
-            status,
-            Json(ApiErrorResponse::new(ApiErrorCode::Unauthenticated, message)),
-        )
-            .into_response();
+        let mut response =
+            ApiError::new(mode.unauthenticated_status(), ApiErrorCode::Unauthenticated, message).into_response();
         response.headers_mut().insert(
             mode.challenge_header(),
             HeaderValue::from_static("Bearer realm=\"tachyon-cache\""),
@@ -253,17 +241,9 @@ impl CacheJobTokenState {
             mode: CacheTokenAuthMode::Origin,
         }
     }
-
-    #[must_use]
-    pub fn proxy(verifier: CacheJobTokenVerifier) -> Self {
-        Self {
-            verifier,
-            mode: CacheTokenAuthMode::Proxy,
-        }
-    }
 }
 
-/// Fail-closed `CacheJobToken` middleware for Container Ingress (origin or proxy mode).
+/// Fail-closed `CacheJobToken` middleware for Container Ingress origin endpoints.
 pub async fn cache_job_token_middleware(
     State(state): State<CacheJobTokenState>,
     mut request: Request,
@@ -360,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn decoupled_extraction_supports_origin_and_proxy_authorization_headers() {
+    fn origin_extraction_and_challenge_headers_match_bearer_spec() {
         let mut origin_headers = HeaderMap::new();
         origin_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok.sig"));
         assert_eq!(
@@ -368,22 +348,8 @@ mod tests {
             Ok("tok.sig")
         );
 
-        let mut proxy_headers = HeaderMap::new();
-        proxy_headers.insert(
-            header::PROXY_AUTHORIZATION,
-            HeaderValue::from_static("Bearer proxy.sig"),
-        );
-        assert_eq!(
-            extract_bearer_token(&proxy_headers, &CacheTokenAuthMode::Proxy.request_header()),
-            Ok("proxy.sig")
-        );
-
         let origin_resp = CacheJobTokenError::MissingCredentials.into_http_response(CacheTokenAuthMode::Origin);
         assert_eq!(origin_resp.status(), StatusCode::UNAUTHORIZED);
         assert!(origin_resp.headers().contains_key(header::WWW_AUTHENTICATE));
-
-        let proxy_resp = CacheJobTokenError::MissingCredentials.into_http_response(CacheTokenAuthMode::Proxy);
-        assert_eq!(proxy_resp.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
-        assert!(proxy_resp.headers().contains_key(header::PROXY_AUTHENTICATE));
     }
 }

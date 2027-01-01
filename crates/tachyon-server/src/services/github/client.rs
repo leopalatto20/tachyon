@@ -207,7 +207,7 @@ impl GitHubClient {
 
     /// Exchange a one-time GitHub App Manifest `code` for the newly created App's credentials.
     pub async fn convert_app_manifest(&self, code: &str) -> Result<ManifestConversionResponse, GitHubError> {
-        let encoded_code = url::form_urlencoded::byte_serialize(code.as_bytes()).collect::<String>();
+        let encoded_code = encode_segment(code);
         let url = self.endpoint(&format!("/app-manifests/{encoded_code}/conversions"))?;
 
         let response = self.send_with_retry(Method::POST, &url, None, None, None).await?;
@@ -665,7 +665,9 @@ fn extract_rate_limit_delay(status: StatusCode, headers: &HeaderMap) -> Option<D
         .and_then(|value| value.to_str().ok())
         .and_then(|raw| raw.trim().parse::<i64>().ok());
 
-    let wait_secs = reset_secs.map(|reset| (reset - now_secs).max(1) as u64).unwrap_or(1);
+    let wait_secs = reset_secs
+        .map(|reset| u64::try_from(reset.saturating_sub(now_secs).max(1)).unwrap_or(1))
+        .unwrap_or(1);
     Some(Duration::from_secs(wait_secs))
 }
 

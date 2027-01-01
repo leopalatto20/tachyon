@@ -294,7 +294,9 @@ async fn run_login(
     )?;
     out.flush()?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.wait);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(args.wait))
+        .ok_or_else(|| CliError::Usage("`--wait` duration is too large".to_owned()))?;
     loop {
         if tokio::time::Instant::now() >= deadline {
             writeln!(

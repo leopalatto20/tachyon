@@ -8,7 +8,7 @@ use super::runs::{group_runs, summarize_run};
 use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use crate::models::{GithubInstallation, Repository, WorkflowJob, WorkflowJobConclusion, WorkflowJobStatus};
 use crate::services::github::{GitHubCredentialBroker, GitHubError};
-use crate::services::{JobCancellationRegistry, JobEventBroadcaster};
+use crate::services::{JobCancellationRegistry, JobEventBroadcaster, LogService};
 use crate::support::{GitHubRunId, WorkflowJobId, write_transaction};
 
 /// Services needed to reconcile a cancellation locally and upstream.
@@ -16,6 +16,7 @@ pub struct CancelServices<'a> {
     pub broker: &'a GitHubCredentialBroker,
     pub cancellations: &'a JobCancellationRegistry,
     pub events: &'a JobEventBroadcaster,
+    pub logs: &'a LogService,
 }
 
 /// Cancel a job's run on GitHub, then stop it locally.
@@ -54,6 +55,7 @@ pub async fn cancel_job(
     if !executor_signalled || job.status == WorkflowJobStatus::Queued {
         if let Some(event) = mark_cancelled(job.id).await? {
             services.events.publish(event);
+            services.logs.complete_job(job.id, "cancelled", Some("cancelled"));
         }
         // Closes the window where an executor registered between the first signal and the commit...
         executor_signalled |= services.cancellations.cancel(job.id);

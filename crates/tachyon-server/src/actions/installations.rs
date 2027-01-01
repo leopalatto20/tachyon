@@ -3,7 +3,7 @@ use laravel::time::Timestamp;
 
 use crate::models::{AccountType, GithubInstallation, Repository};
 use crate::services::github::{GitHubCredentialBroker, GitHubInstallationSummary};
-use crate::support::{GitHubInstallationId, LocalInstallationId};
+use crate::support::{GitHubInstallationId, LocalInstallationId, write_transaction};
 
 /// Observed state of a GitHub App installation, from a webhook payload or `GET /app/installations`.
 #[derive(Debug, Clone)]
@@ -41,46 +41,54 @@ pub async fn upsert_installation(
     snapshot: InstallationSnapshot,
     broker: &GitHubCredentialBroker,
 ) -> laravel::Result<GithubInstallation> {
-    let existing = GithubInstallation::query()
-        .filter(GithubInstallation::github_installation_id.eq(snapshot.github_installation_id.get()))
-        .first()
-        .await?;
+    let is_suspended = snapshot.suspended_at.is_some();
+    let external_id = snapshot.github_installation_id;
 
-    let newly_suspended =
-        snapshot.suspended_at.is_some() && existing.as_ref().is_none_or(|row| row.suspended_at.is_none());
-
-    let installation = match existing {
-        Some(mut installation) => {
-            update!(installation {
-                account_login: snapshot.account_login,
-                account_type: snapshot.account_type,
-                target_id: snapshot.target_id,
-                app_slug: snapshot.app_slug,
-                access_tokens_url: snapshot.access_tokens_url,
-                permissions_json: snapshot.permissions,
-                suspended_at: snapshot.suspended_at,
-            })
+    let installation = write_transaction(async move |_| {
+        let existing = GithubInstallation::query()
+            .filter(GithubInstallation::github_installation_id.eq(snapshot.github_installation_id.get()))
+            .first()
             .await?;
-            installation
-        }
-        None => {
-            create!(GithubInstallation {
-                github_installation_id: snapshot.github_installation_id.get(),
-                account_login: snapshot.account_login,
-                account_type: snapshot.account_type,
-                target_id: snapshot.target_id,
-                app_slug: snapshot.app_slug,
-                access_tokens_url: snapshot.access_tokens_url,
-                permissions_json: snapshot.permissions,
-                suspended_at: snapshot.suspended_at,
-            })
-            .await?
-        }
-    };
 
-    if newly_suspended {
-        disable_installation_repositories(installation.local_id()).await?;
-        broker.evict_installation(installation.external_id());
+        let installation = match existing {
+            Some(mut installation) => {
+                update!(installation {
+                    account_login: snapshot.account_login.clone(),
+                    account_type: snapshot.account_type,
+                    target_id: snapshot.target_id,
+                    app_slug: snapshot.app_slug.clone(),
+                    access_tokens_url: snapshot.access_tokens_url.clone(),
+                    permissions_json: snapshot.permissions.clone(),
+                    suspended_at: snapshot.suspended_at,
+                })
+                .await?;
+                installation
+            }
+            None => {
+                create!(GithubInstallation {
+                    github_installation_id: snapshot.github_installation_id.get(),
+                    account_login: snapshot.account_login.clone(),
+                    account_type: snapshot.account_type,
+                    target_id: snapshot.target_id,
+                    app_slug: snapshot.app_slug.clone(),
+                    access_tokens_url: snapshot.access_tokens_url.clone(),
+                    permissions_json: snapshot.permissions.clone(),
+                    suspended_at: snapshot.suspended_at,
+                })
+                .await?
+            }
+        };
+
+        if is_suspended {
+            disable_installation_repositories(installation.local_id()).await?;
+        }
+
+        Ok(installation)
+    })
+    .await?;
+
+    if is_suspended {
+        broker.evict_installation(external_id);
     }
 
     Ok(installation)
@@ -93,24 +101,28 @@ pub async fn suspend_installation(
     github_installation_id: GitHubInstallationId,
     broker: &GitHubCredentialBroker,
 ) -> laravel::Result<()> {
+    write_transaction(async move |_| {
+        let Some(mut installation) = GithubInstallation::query()
+            .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
+            .first()
+            .await?
+        else {
+            return Ok(());
+        };
+
+        if installation.suspended_at.is_none() {
+            update!(installation {
+                suspended_at: Some(laravel::now().timestamp()),
+            })
+            .await?;
+        }
+
+        disable_installation_repositories(installation.local_id()).await
+    })
+    .await?;
+
     broker.evict_installation(github_installation_id);
-
-    let Some(mut installation) = GithubInstallation::query()
-        .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
-        .first()
-        .await?
-    else {
-        return Ok(());
-    };
-
-    if installation.suspended_at.is_none() {
-        update!(installation {
-            suspended_at: Some(laravel::now().timestamp()),
-        })
-        .await?;
-    }
-
-    disable_installation_repositories(installation.local_id()).await
+    Ok(())
 }
 
 /// Disable every registered repository of a local installation without touching their history.

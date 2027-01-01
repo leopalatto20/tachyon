@@ -140,15 +140,17 @@ pub async fn serve_container_surface(
         let proxy = proxy.clone();
         let tunnel_tracker = tracker.clone();
         let mut conn_shutdown_rx = shutdown_rx.clone();
+        let tunnel_shutdown_rx = shutdown_rx.clone();
 
         tracker.spawn(async move {
             let service = service_fn(move |req: Request<Incoming>| {
                 let router = router.clone();
                 let proxy = proxy.clone();
                 let tunnel_tracker = tunnel_tracker.clone();
+                let tunnel_shutdown_rx = tunnel_shutdown_rx.clone();
                 async move {
                     let response = if req.method() == Method::CONNECT {
-                        handle_connect_request(req, proxy, tunnel_tracker).await
+                        handle_connect_request(req, proxy, tunnel_tracker, tunnel_shutdown_rx).await
                     } else {
                         forward_to_origin_router(req, peer_addr, router).await
                     };
@@ -224,6 +226,7 @@ async fn handle_connect_request(
     req: Request<Incoming>,
     proxy: ContainerProxyState,
     tunnel_tracker: TaskTracker,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     let claims = match authenticate_connect(req.headers(), &proxy.verifier) {
         Ok(claims) => claims,
@@ -309,9 +312,17 @@ async fn handle_connect_request(
         tunnel_tracker.spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    if let Err(err) =
-                        run_bumped_tunnel(upgraded, upstream_tcp, server_cfg, upstream_tls, target, claims, proxy).await
-                    {
+                    let args = BumpedTunnelArgs {
+                        upgraded,
+                        upstream_tcp,
+                        server_cfg,
+                        upstream_tls,
+                        target,
+                        claims,
+                        proxy,
+                        shutdown_rx,
+                    };
+                    if let Err(err) = run_bumped_tunnel(args).await {
                         tracing::debug!(error = %err, "bumped HTTPS tunnel ended with error");
                     }
                 }
@@ -326,13 +337,25 @@ async fn handle_connect_request(
                 Ok(upgraded) => {
                     let mut client_io = TokioIo::new(upgraded);
                     let mut upstream_tcp = upstream_tcp;
-                    if let Err(err) = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_tcp).await {
-                        tracing::debug!(
-                            job_id = claims.job_id,
-                            host = %target.host,
-                            error = %err,
-                            "spliced CONNECT tunnel closed"
-                        );
+                    tokio::select! {
+                        biased;
+                        res = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_tcp) => {
+                            if let Err(err) = res {
+                                tracing::debug!(
+                                    job_id = claims.job_id,
+                                    host = %target.host,
+                                    error = %err,
+                                    "spliced CONNECT tunnel closed"
+                                );
+                            }
+                        }
+                        () = wait_for_shutdown(&mut shutdown_rx) => {
+                            tracing::debug!(
+                                job_id = claims.job_id,
+                                host = %target.host,
+                                "spliced CONNECT tunnel terminated by server shutdown"
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -521,7 +544,7 @@ async fn handshake_upstream_http1(
     Ok(sender)
 }
 
-async fn run_bumped_tunnel(
+struct BumpedTunnelArgs {
     upgraded: hyper::upgrade::Upgraded,
     upstream_tcp: TcpStream,
     server_cfg: Arc<rustls::ServerConfig>,
@@ -529,7 +552,20 @@ async fn run_bumped_tunnel(
     target: ValidatedTarget,
     claims: CacheJobClaims,
     proxy: ContainerProxyState,
-) -> Result<(), String> {
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+async fn run_bumped_tunnel(args: BumpedTunnelArgs) -> Result<(), String> {
+    let BumpedTunnelArgs {
+        upgraded,
+        upstream_tcp,
+        server_cfg,
+        upstream_tls,
+        target,
+        claims,
+        proxy,
+        mut shutdown_rx,
+    } = args;
     let acceptor = TlsAcceptor::from(server_cfg);
     let client_tls = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, acceptor.accept(TokioIo::new(upgraded)))
         .await
@@ -558,12 +594,20 @@ async fn run_bumped_tunnel(
         }
     });
 
-    server_http1::Builder::new()
+    let conn = server_http1::Builder::new()
         .preserve_header_case(false)
         .keep_alive(true)
-        .serve_connection(TokioIo::new(client_tls), service)
-        .await
-        .map_err(|err| format!("bumped HTTP/1.1 connection error: {err}"))
+        .serve_connection(TokioIo::new(client_tls), service);
+    tokio::pin!(conn);
+
+    tokio::select! {
+        biased;
+        res = conn.as_mut() => res.map_err(|err| format!("bumped HTTP/1.1 connection error: {err}")),
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            conn.as_mut().graceful_shutdown();
+            conn.await.map_err(|err| format!("bumped HTTP/1.1 connection error: {err}"))
+        }
+    }
 }
 
 async fn handle_bumped_http_request(

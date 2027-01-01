@@ -12,26 +12,18 @@ trap 'rm -rf "$tmpdir"' EXIT
 pid_fmt=$!
 
 (
-    if cargo tree -q -p tachyon-cli -e normal --prefix none | grep -Eq '^(tachyon-server|laravel-rust) '; then
+    cli_tree="$(cargo tree -q -p tachyon-cli -e normal --prefix none)"
+    if grep -Eq '^(tachyon-server|laravel-rust) ' <<<"$cli_tree"; then
         echo "ERROR: tachyon-cli must never depend on tachyon-server or laravel-rust" >&2
         exit 1
     fi
-    if cargo tree -q -p tachyon-shared -e normal --prefix none | grep -Eq '^(tachyon-server|tachyon-cli|laravel-rust|axum|tokio|reqwest|rusqlite|tokio-postgres) '; then
+    shared_tree="$(cargo tree -q -p tachyon-shared -e normal --prefix none)"
+    if grep -Eq '^(tachyon-server|tachyon-cli|laravel-rust|axum|tokio|reqwest|rusqlite|tokio-postgres) ' <<<"$shared_tree"; then
         echo "ERROR: tachyon-shared must remain a pure shared kernel with no web, DB, or async runtime deps" >&2
         exit 1
     fi
 ) >"$tmpdir/dag.log" 2>&1 &
 pid_dag=$!
-
-(
-    advisory_dir="${CARGO_HOME:-$HOME/.cargo}/advisory-dbs"
-    if [[ -z "${CI:-}" && -z "${VERIFY_ONLINE:-}" ]] && compgen -G "$advisory_dir/advisory-db-*" >/dev/null; then
-        cargo deny --offline check
-    else
-        cargo deny check
-    fi
-) >"$tmpdir/deny.log" 2>&1 &
-pid_deny=$!
 
 # Track failures across both foreground and background lanes without losing output.
 failed=0
@@ -40,6 +32,20 @@ echo "==> [1/5] Running Clippy fitness checks (cargo clippy)"
 if ! cargo clippy --workspace --all-targets -- -D warnings; then
     failed=1
 fi
+
+# Start cargo deny after clippy has populated Cargo's crate cache so --offline
+# does not race cold downloads, while still hiding its latency behind cargo test.
+(
+    advisory_dir="${CARGO_HOME:-$HOME/.cargo}/advisory-dbs"
+    if [[ -z "${CI:-}" && -z "${VERIFY_ONLINE:-}" ]] \
+        && compgen -G "$advisory_dir/advisory-db-*" >/dev/null \
+        && cargo metadata --offline --format-version 1 >/dev/null 2>&1; then
+        cargo deny --offline check
+    else
+        cargo deny check
+    fi
+) >"$tmpdir/deny.log" 2>&1 &
+pid_deny=$!
 
 echo "==> [2/5] Running workspace tests (cargo test)"
 if ! cargo test --workspace; then

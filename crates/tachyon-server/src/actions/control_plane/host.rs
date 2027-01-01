@@ -222,21 +222,19 @@ fn node_response(node: RunnerNode) -> HostNodeResponse {
 }
 
 async fn build_slot_snapshots(slots: &[RunnerSlot]) -> laravel::Result<(Vec<HostRunnerSlot>, HostSaturation)> {
-    let active_jobs = WorkflowJob::query()
-        .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
+    let queued_jobs = WorkflowJob::query()
+        .filter(WorkflowJob::status.eq(WorkflowJobStatus::Queued))
+        .count()
+        .await?;
+    let in_progress = WorkflowJob::query()
+        .filter(WorkflowJob::status.eq(WorkflowJobStatus::InProgress))
         .order_by(WorkflowJob::id.desc())
         .get()
         .await?;
 
-    let mut queued_jobs = 0_u64;
-    let mut in_progress_jobs = 0_u64;
+    let in_progress_jobs = u64::try_from(in_progress.len()).unwrap_or(u64::MAX);
     let mut job_by_slot: HashMap<i64, WorkflowJob> = HashMap::new();
-    for job in active_jobs {
-        match job.status {
-            WorkflowJobStatus::Queued => queued_jobs += 1,
-            WorkflowJobStatus::InProgress => in_progress_jobs += 1,
-            _ => {}
-        }
+    for job in in_progress {
         if let Some(slot_id) = job.runner_slot_id {
             job_by_slot.entry(slot_id).or_insert(job);
         }

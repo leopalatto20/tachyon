@@ -6,12 +6,12 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::time::Timestamp;
 use tachyon_shared::{JobLogLine, JobLogStreamComplete, JobLogsResponse, LogPruneResponse, LogSource, StepLogStatus};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use crate::actions::job_events::{PendingJobEvent, record_dedup_job_event};
 use crate::config::logs::LogsConfig;
 use crate::services::docker::{ContainerLogChunk, ContainerLogStream};
-use crate::services::logs::hub::{DEFAULT_JOB_LOG_HUB_CAPACITY, JobLogHub, JobLogHubItem};
+use crate::services::logs::hub::{DEFAULT_JOB_LOG_HUB_CAPACITY, JobLogHub, JobLogSubscription};
 use crate::services::logs::masker::SecretMasker;
 use crate::services::logs::storage::{
     JobLogWriter, LogReadQuery, LogStorageError, prune_expired_logs, read_job_logs, read_job_logs_after_seq,
@@ -32,6 +32,30 @@ const CONTAINER_LOG_CHANNEL_CAPACITY: usize = 512;
 
 /// Maximum retry attempts for short transactional outbox commits.
 const OUTBOX_TX_ATTEMPTS: u32 = 3;
+
+/// Maximum completed job IDs retained as tombstones so trailing async wiretap/container events
+/// cannot recreate `JobLogState` with an empty `SecretMasker` after `complete_job`.
+const MAX_COMPLETED_JOB_TOMBSTONES: usize = 4096;
+
+#[derive(Default)]
+struct JobLogRegistry {
+    active: HashMap<i64, JobLogState>,
+    completed: HashSet<i64>,
+    completed_order: VecDeque<i64>,
+}
+
+impl JobLogRegistry {
+    fn mark_completed(&mut self, job_id: i64) {
+        if self.completed.insert(job_id) {
+            self.completed_order.push_back(job_id);
+            while self.completed_order.len() > MAX_COMPLETED_JOB_TOMBSTONES {
+                if let Some(oldest) = self.completed_order.pop_front() {
+                    self.completed.remove(&oldest);
+                }
+            }
+        }
+    }
+}
 
 struct StepRingState {
     name: String,
@@ -158,7 +182,7 @@ struct LogServiceInner {
     hub: JobLogHub,
     wiretap: WiretapHandle,
     reassembler: Mutex<StreamReassembler>,
-    jobs: Mutex<HashMap<i64, JobLogState>>,
+    jobs: Mutex<JobLogRegistry>,
 }
 
 /// Core log-projection service managing the non-blocking proxy Wire Tap consumer, container
@@ -207,7 +231,7 @@ impl LogService {
                 hub: JobLogHub::new(hub_capacity),
                 wiretap,
                 reassembler: Mutex::new(StreamReassembler::new()),
-                jobs: Mutex::new(HashMap::new()),
+                jobs: Mutex::new(JobLogRegistry::default()),
             }),
         };
 
@@ -266,8 +290,10 @@ impl LogService {
             .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        jobs.completed.remove(&job_id);
         match self.ensure_job_state(&mut jobs, job_id) {
-            Ok(state) => state.masker.register_secrets(secrets),
+            Ok(Some(state)) => state.masker.register_secrets(secrets),
+            Ok(None) => {}
             Err(err) => {
                 tracing::warn!(job_id, error = %err, "failed to initialize log state for secret registration");
             }
@@ -303,7 +329,7 @@ impl LogService {
                 .jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Ok(state) = self.ensure_job_state(&mut jobs, job_id) else {
+            let Ok(Some(state)) = self.ensure_job_state(&mut jobs, job_id) else {
                 return;
             };
 
@@ -364,7 +390,7 @@ impl LogService {
                 .jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(state) = jobs.get_mut(&job_id) else {
+            let Some(state) = jobs.active.get_mut(&job_id) else {
                 return;
             };
 
@@ -419,7 +445,7 @@ impl LogService {
                 .jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Ok(state) = self.ensure_job_state(&mut jobs, job_id) else {
+            let Ok(Some(state)) = self.ensure_job_state(&mut jobs, job_id) else {
                 return;
             };
 
@@ -470,7 +496,8 @@ impl LogService {
                 .jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(mut state) = jobs.remove(&job_id) {
+            jobs.mark_completed(job_id);
+            if let Some(mut state) = jobs.active.remove(&job_id) {
                 let _ = state.writer.flush();
                 state.writer.last_seq()
             } else {
@@ -502,7 +529,7 @@ impl LogService {
 
     /// Subscribe to live SSE log items for `job_id` (must be called *before* reading NVMe replay).
     #[must_use]
-    pub fn subscribe(&self, job_id: i64) -> broadcast::Receiver<JobLogHubItem> {
+    pub fn subscribe(&self, job_id: i64) -> JobLogSubscription {
         self.inner.hub.subscribe(job_id)
     }
 
@@ -526,7 +553,7 @@ impl LogService {
                 .jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            jobs.keys().copied().collect()
+            jobs.active.keys().copied().collect()
         };
         let retention = retention_override.unwrap_or(self.inner.retention);
         prune_expired_logs(&self.inner.logs_dir, retention, &active_jobs)
@@ -547,21 +574,24 @@ impl LogService {
             .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = jobs.get_mut(&job_id) {
+        if let Some(state) = jobs.active.get_mut(&job_id) {
             let _ = state.writer.flush();
         }
     }
 
     fn ensure_job_state<'a>(
         &self,
-        jobs: &'a mut HashMap<i64, JobLogState>,
+        jobs: &'a mut JobLogRegistry,
         job_id: i64,
-    ) -> Result<&'a mut JobLogState, LogStorageError> {
-        match jobs.entry(job_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+    ) -> Result<Option<&'a mut JobLogState>, LogStorageError> {
+        if jobs.completed.contains(&job_id) {
+            return Ok(None);
+        }
+        match jobs.active.entry(job_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(Some(entry.into_mut())),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let state = JobLogState::new(&self.inner.logs_dir, job_id, self.inner.max_bytes_per_job)?;
-                Ok(entry.insert(state))
+                Ok(Some(entry.insert(state)))
             }
         }
     }

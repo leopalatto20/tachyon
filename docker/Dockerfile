@@ -102,8 +102,14 @@ RUN set -eux; \
         /home/runner/_work \
         /home/runner/.cache \
         /home/runner/.cache/sccache \
+        /home/runner/.cache/pnpm \
+        /home/runner/.cache/composer \
+        /home/runner/.cache/uv \
         /home/runner/.cargo \
         /home/runner/.npm \
+        /home/runner/go \
+        /home/runner/go/pkg \
+        /home/runner/go/pkg/mod \
         /opt/hostedtoolcache; \
     install -d -o root -g root -m 0755 /run/tachyon
 

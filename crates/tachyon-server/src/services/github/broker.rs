@@ -311,12 +311,22 @@ impl GitHubCredentialBroker {
                 match snapshot {
                     Some(data) => Ok(data),
                     // The snapshot was invalidated mid-request; an empty list would read as "every installation removed".
-                    None => match self.list_installations(None).await? {
-                        ConditionalResponse::Modified { data, .. } => Ok(data),
-                        ConditionalResponse::NotModified => Err(GitHubError::InvalidResponse(
-                            "unconditional installation listing returned 304".to_owned(),
-                        )),
-                    },
+                    None => {
+                        let fallback_gen = self.cache_generation.load(Ordering::Acquire);
+                        match self.list_installations(None).await? {
+                            ConditionalResponse::Modified { data, etag } => {
+                                let mut listings =
+                                    self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if self.cache_generation.load(Ordering::Acquire) == fallback_gen {
+                                    listings.installations = etag.map(|etag| (etag, data.clone()));
+                                }
+                                Ok(data)
+                            }
+                            ConditionalResponse::NotModified => Err(GitHubError::InvalidResponse(
+                                "unconditional installation listing returned 304".to_owned(),
+                            )),
+                        }
+                    }
                 }
             }
         }
@@ -365,12 +375,29 @@ impl GitHubCredentialBroker {
                     .map(|(_, data)| data.clone());
                 match snapshot {
                     Some(data) => Ok(data),
-                    None => match self.list_installation_repositories(installation_id, None).await? {
-                        ConditionalResponse::Modified { data, .. } => Ok(data),
-                        ConditionalResponse::NotModified => Err(GitHubError::InvalidResponse(
-                            "unconditional repository listing returned 304".to_owned(),
-                        )),
-                    },
+                    None => {
+                        let fallback_gen = self.cache_generation.load(Ordering::Acquire);
+                        match self.list_installation_repositories(installation_id, None).await? {
+                            ConditionalResponse::Modified { data, etag } => {
+                                let mut listings =
+                                    self.listings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if self.cache_generation.load(Ordering::Acquire) == fallback_gen {
+                                    match etag {
+                                        Some(etag) => {
+                                            listings.repositories.insert(installation_id, (etag, data.clone()));
+                                        }
+                                        None => {
+                                            listings.repositories.remove(&installation_id);
+                                        }
+                                    }
+                                }
+                                Ok(data)
+                            }
+                            ConditionalResponse::NotModified => Err(GitHubError::InvalidResponse(
+                                "unconditional repository listing returned 304".to_owned(),
+                            )),
+                        }
+                    }
                 }
             }
         }
@@ -661,6 +688,16 @@ async fn mark_installation_suspended(github_installation_id: GitHubInstallationI
 }
 
 async fn clear_installation_suspended_if_set(github_installation_id: GitHubInstallationId) -> Result<(), GitHubError> {
+    let existing = GithubInstallation::query()
+        .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))
+        .first()
+        .await
+        .map_err(|err| GitHubError::Database(err.to_string()))?;
+
+    if existing.as_ref().is_none_or(|record| record.suspended_at.is_none()) {
+        return Ok(());
+    }
+
     write_transaction(async move |_| {
         let installation = GithubInstallation::query()
             .filter(GithubInstallation::github_installation_id.eq(github_installation_id.get()))

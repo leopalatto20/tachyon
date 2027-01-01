@@ -489,15 +489,28 @@ pub fn read_job_logs_after_seq(
     job_id: i64,
     after_seq: u64,
 ) -> Result<Vec<JobLogLine>, LogStorageError> {
-    Ok(read_job_logs(
-        logs_dir,
-        job_id,
-        LogReadQuery {
-            after_seq: Some(after_seq),
-            ..Default::default()
+    let log_path = log_file_path(logs_dir, job_id);
+    let idx_path = idx_file_path(logs_dir, job_id);
+
+    if !log_path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let file_len = fs::metadata(&log_path)?.len();
+    let loaded = load_index(&idx_path, file_len)?;
+    let mut file = File::open(&log_path)?;
+    let start_offset = seek_offset_for_seq(&loaded.checkpoints, after_seq.saturating_add(1));
+    let mut matched = Vec::new();
+    read_range_entries(
+        &mut file,
+        ByteRange {
+            start: start_offset,
+            end: file_len,
         },
-    )?
-    .lines)
+        &mut matched,
+        |entry| entry.seq > after_seq,
+    )?;
+    Ok(matched)
 }
 
 /// Delete expired `<job_id>.log` and `<job_id>.idx` files older than `retention`, skipping active jobs.

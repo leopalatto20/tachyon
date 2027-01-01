@@ -26,16 +26,6 @@ impl ApiError {
             payload: ApiErrorResponse::new(code, message),
         }
     }
-
-    #[must_use]
-    pub const fn status(&self) -> StatusCode {
-        self.status
-    }
-
-    #[must_use]
-    pub const fn payload(&self) -> &ApiErrorResponse {
-        &self.payload
-    }
 }
 
 impl axum::response::IntoResponse for ApiError {

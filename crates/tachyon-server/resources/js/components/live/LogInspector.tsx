@@ -167,6 +167,8 @@ export function LogInspector({
     const [lines, setLines] = useState<JobLogLine[]>([]);
     const [baseSteps, setBaseSteps] = useState<JobLogStepSummary[]>([]);
     const [logsLoading, setLogsLoading] = useState(false);
+    const [logsError, setLogsError] = useState<string | null>(null);
+    const [logsReloadNonce, setLogsReloadNonce] = useState(0);
     const [streamStatus, setStreamStatus] = useState<'idle' | 'connecting' | 'streaming' | 'complete' | 'error'>(
         'idle',
     );
@@ -275,6 +277,7 @@ export function LogInspector({
         if (!selectedJobId) {
             setLines([]);
             setBaseSteps([]);
+            setLogsError(null);
             setStreamStatus('idle');
             setStreamCompletion(null);
             setHighlightedSeq(null);
@@ -286,10 +289,14 @@ export function LogInspector({
         const controller = new AbortController();
         let eventSource: EventSource | null = null;
         let disposed = false;
+        let pendingLines: JobLogLine[] = [];
+        let pendingUnseen = 0;
+        let flushRafId: number | null = null;
 
         setLines([]);
         setBaseSteps([]);
         setLogsLoading(true);
+        setLogsError(null);
         setStreamStatus('connecting');
         setStreamCompletion(null);
         setHighlightedSeq(null);
@@ -297,14 +304,38 @@ export function LogInspector({
         setTailLocked(true);
         seenSeqRef.current = new Set();
 
+        const flushPendingLines = () => {
+            flushRafId = null;
+            if (disposed || pendingLines.length === 0) {
+                pendingLines = [];
+                pendingUnseen = 0;
+                return;
+            }
+            const batch = pendingLines;
+            const unseenDelta = pendingUnseen;
+            pendingLines = [];
+            pendingUnseen = 0;
+            setLines((prev) => prev.concat(batch));
+            if (unseenDelta > 0) {
+                setUnseenCount((count) => count + unseenDelta);
+            }
+        };
+
         const appendIncomingLine = (incoming: JobLogLine) => {
             if (seenSeqRef.current.has(incoming.seq)) {
                 return;
             }
             seenSeqRef.current.add(incoming.seq);
-            setLines((prev) => [...prev, incoming]);
+            pendingLines.push(incoming);
             if (!tailLockedRef.current) {
-                setUnseenCount((count) => count + 1);
+                pendingUnseen += 1;
+            }
+            if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+                if (flushRafId === null) {
+                    flushRafId = window.requestAnimationFrame(flushPendingLines);
+                }
+            } else {
+                flushPendingLines();
             }
         };
 
@@ -334,6 +365,7 @@ export function LogInspector({
 
             source.addEventListener('complete', (event) => {
                 if (disposed) return;
+                flushPendingLines();
                 try {
                     const parsed = JSON.parse((event as MessageEvent<string>).data) as JobLogStreamComplete;
                     setStreamCompletion(parsed);
@@ -384,20 +416,30 @@ export function LogInspector({
                     openStream(maxSeq);
                 }
             })
-            .catch(() => {
-                if (disposed) return;
+            .catch((err: unknown) => {
+                if (disposed || controller.signal.aborted) return;
                 setLogsLoading(false);
-                if (!activeJobTerminalRef.current) {
+                if (!activeJobTerminalRef.current && typeof EventSource !== 'undefined') {
                     openStream(0);
+                } else {
+                    setLogsError(err instanceof Error ? err.message : 'Failed to load job logs');
+                    setStreamStatus('error');
                 }
             });
 
         return () => {
             disposed = true;
+            if (
+                flushRafId !== null &&
+                typeof window !== 'undefined' &&
+                typeof window.cancelAnimationFrame === 'function'
+            ) {
+                window.cancelAnimationFrame(flushRafId);
+            }
             controller.abort();
             eventSource?.close();
         };
-    }, [selectedJobId]);
+    }, [selectedJobId, logsReloadNonce]);
 
     const failedStepNumbers = useMemo(() => {
         const set = new Set<number>();
@@ -645,6 +687,8 @@ export function LogInspector({
                             <MonoChip className="shrink-0 border-accent-border bg-accent-muted text-accent">
                                 LIVE
                             </MonoChip>
+                        ) : streamStatus === 'error' ? (
+                            <MonoChip className="shrink-0 border-err-border bg-err-bg text-err">STREAM ERROR</MonoChip>
                         ) : null}
                     </div>
                     <div className="flex min-w-0 items-center gap-1.5 overflow-hidden text-[11.5px] leading-4 whitespace-nowrap text-ink-soft t-tabular">
@@ -827,7 +871,12 @@ export function LogInspector({
                 <div className="border-b border-border-subtle bg-surface/20 px-3.5">
                     <Tabs
                         value={selectedJobId !== null ? String(selectedJobId) : undefined}
-                        onValueChange={(value) => setSelectedJobId(Number(value))}
+                        onValueChange={(value) => {
+                            const nextId = Number(value);
+                            if (Number.isFinite(nextId) && nextId > 0) {
+                                setSelectedJobId(nextId);
+                            }
+                        }}
                     >
                         <TabsList aria-label="Jobs in workflow run" className="gap-1 overflow-x-auto border-b-0">
                             {jobs.map((job) => (
@@ -886,6 +935,13 @@ export function LogInspector({
                 {jobsError ? (
                     <div className="flex h-full items-center justify-center p-6 text-center text-[12px] text-err">
                         {jobsError}
+                    </div>
+                ) : logsError && lines.length === 0 ? (
+                    <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
+                        <p className="font-mono text-[12px] text-err">{logsError}</p>
+                        <Button size="sm" variant="default" onClick={() => setLogsReloadNonce((n) => n + 1)}>
+                            Retry
+                        </Button>
                     </div>
                 ) : jobsLoading || logsLoading ? (
                     <div
@@ -949,11 +1005,10 @@ export function LogInspector({
                                             position: 'absolute',
                                             top: `${item.start}px`,
                                             left: 0,
-                                            right: 0,
                                             height: `${LOG_ROW_HEIGHT}px`,
                                         }}
                                         className={cn(
-                                            'flex items-center gap-2 px-3 whitespace-pre',
+                                            'flex min-w-full w-max items-center gap-2 px-3 whitespace-pre',
                                             isStderr && 'bg-[var(--t-log-err-bg)]',
                                             isHighlighted &&
                                                 'border-l-[3px] border-l-[var(--t-log-err-rail)] bg-[var(--t-log-err-highlight)] pl-[9px]',
@@ -966,7 +1021,7 @@ export function LogInspector({
                                             {formatLogTimestamp(line.timestamp)}
                                         </span>
                                         <LogSourceTag source={line.source} className="shrink-0" />
-                                        <span className="min-w-0 flex-1 overflow-hidden text-ellipsis">
+                                        <span className="flex-1">
                                             {segments.length === 0
                                                 ? ' '
                                                 : segments.map((seg, segIdx) => (

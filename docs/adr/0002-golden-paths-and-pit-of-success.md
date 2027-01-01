@@ -37,7 +37,7 @@ Establish a single **Golden Path** for every recurring pattern and ratchet each 
 
 ### 5. Mechanical Enforcement
 - `clippy.toml`: bans `reqwest::get` alongside process-exit and env-mutation APIs.
-- `crates/tachyon-server/tests/architecture.rs` (run by `./scripts/verify.sh`): enforces zero `#[allow(...)]` in production `src/`, the `ApiJson` + `IntoResponse` handler Golden Path, confinement of SQLite write-lock SQL to `support/db.rs`, confinement of broker pairing internals to `broker.rs`, confinement of label logic to `support/labels.rs`, and zero manual `install_default()` calls.
+- `crates/tachyon-server/tests/integration/architecture.rs` (run by `./scripts/verify.sh`): enforces zero `#[allow(...)]` in production `src/`, the `ApiJson` + `IntoResponse` handler Golden Path, confinement of SQLite write-lock SQL to `support/db.rs`, confinement of broker pairing internals to `broker.rs`, confinement of label logic to `support/labels.rs`, and zero manual `install_default()` calls.
 
 ## Consequences
 

@@ -195,7 +195,9 @@ export function RepoSettingsDrawer({ repo, open, onOpenChange, onUpdated, onDele
         }
     };
 
-    const activeExistingEnvKeys = repo ? repo.extra_env_keys.filter((key) => !removedEnvKeys.includes(key)) : [];
+    const activeExistingEnvKeys = repo
+        ? repo.extra_env_keys.filter((key) => !removedEnvKeys.includes(key) && !(key in addedEnvVars))
+        : [];
     const stagedEnvKeys = Object.keys(addedEnvVars);
 
     return (
