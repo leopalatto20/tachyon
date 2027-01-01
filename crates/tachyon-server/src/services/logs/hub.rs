@@ -18,6 +18,40 @@ struct JobHubEntry {
     tx: broadcast::Sender<JobLogHubItem>,
 }
 
+/// RAII subscription to a job's live SSE broadcast channel.
+///
+/// Dropping the last active subscription for `job_id` automatically evicts the hub entry so
+/// subscribing to completed or non-existent jobs never leaks broadcast channels.
+pub struct JobLogSubscription {
+    job_id: i64,
+    jobs: Arc<RwLock<HashMap<i64, JobHubEntry>>>,
+    rx: Option<broadcast::Receiver<JobLogHubItem>>,
+}
+
+impl JobLogSubscription {
+    /// Receive the next live log line or terminal completion item.
+    pub async fn recv(&mut self) -> Result<JobLogHubItem, broadcast::error::RecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
+impl Drop for JobLogSubscription {
+    fn drop(&mut self) {
+        // Drop the receiver first so `receiver_count()` reflects our departure.
+        self.rx.take();
+        let mut guard = self.jobs.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&self.job_id)
+            .is_some_and(|entry| entry.tx.receiver_count() == 0)
+        {
+            guard.remove(&self.job_id);
+        }
+    }
+}
+
 /// Per-job in-memory SSE fan-out hub supporting subscribe-before-replay and eviction once a job settles.
 #[derive(Clone)]
 pub struct JobLogHub {
@@ -45,13 +79,17 @@ impl JobLogHub {
     /// Callers MUST invoke `subscribe` *before* replaying persisted NVMe lines so zero events are
     /// lost in the race between disk read and live tailing.
     #[must_use]
-    pub fn subscribe(&self, job_id: i64) -> broadcast::Receiver<JobLogHubItem> {
+    pub fn subscribe(&self, job_id: i64) -> JobLogSubscription {
         let mut guard = self.jobs.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.entry(job_id).or_insert_with(|| {
             let (tx, _) = broadcast::channel(self.capacity);
             JobHubEntry { tx }
         });
-        entry.tx.subscribe()
+        JobLogSubscription {
+            job_id,
+            jobs: Arc::clone(&self.jobs),
+            rx: Some(entry.tx.subscribe()),
+        }
     }
 
     /// Fan out a newly persisted masked log line to active subscribers of `job_id`.
@@ -126,5 +164,20 @@ mod tests {
         assert_eq!(rx.recv().await.expect("line"), JobLogHubItem::Line(line));
         assert_eq!(rx.recv().await.expect("complete"), JobLogHubItem::Complete(complete));
         assert!(matches!(rx.recv().await, Err(broadcast::error::RecvError::Closed)));
+    }
+
+    #[test]
+    fn dropping_last_subscription_evicts_unused_hub_entry() {
+        let hub = JobLogHub::new(16);
+        let sub_a = hub.subscribe(404);
+        let sub_b = hub.subscribe(404);
+        assert!(hub.has_job(404));
+
+        drop(sub_a);
+        assert!(hub.has_job(404));
+
+        drop(sub_b);
+        assert!(!hub.has_job(404));
+        assert_eq!(hub.active_job_count(), 0);
     }
 }

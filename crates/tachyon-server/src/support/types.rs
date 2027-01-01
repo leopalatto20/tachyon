@@ -74,11 +74,6 @@ impl HttpUrl {
     }
 
     #[must_use]
-    pub fn as_url(&self) -> &Url {
-        &self.0
-    }
-
-    #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }

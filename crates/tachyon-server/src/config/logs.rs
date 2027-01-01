@@ -8,15 +8,6 @@ use crate::config::resolve_absolute_path;
 /// Default directory (relative to `app.base_path`) for per-job append-only NVMe logs and sidecar indexes.
 pub const DEFAULT_LOGS_DIR: &str = "storage/app/logs";
 
-/// Default maximum persisted log bytes per job before truncating further disk writes (50 MiB).
-pub const DEFAULT_LOG_MAX_BYTES_PER_JOB: u64 = 50 * 1024 * 1024;
-
-/// Default retention window (in days) for completed job log files on NVMe.
-pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 14;
-
-/// Default periodic interval (in seconds) between scheduled log retention pruning passes (1 hour).
-pub const DEFAULT_LOG_PRUNE_INTERVAL_SECONDS: u64 = 3_600;
-
 /// Configuration for Tachyon's NVMe job log persistence, per-job size cap, and retention pruning.
 #[derive(Clone, Debug, Section)]
 pub struct LogsConfig {

@@ -248,11 +248,13 @@ pub async fn patch_repository(id: i64, patch: Value) -> Result<RepositoryRespons
         let Some(mut repository) = Repository::find(id).await? else {
             return Ok(Err(RepositoryError::NotFound));
         };
-        let current_env = repository
-            .extra_env_enc
-            .as_ref()
-            .map(|env| (**env).clone())
-            .unwrap_or_default();
+        let mut current_env = fields.contains_key("extra_env").then(|| {
+            repository
+                .extra_env_enc
+                .as_ref()
+                .map(|env| (**env).clone())
+                .unwrap_or_default()
+        });
         let mut changes = repository.update();
 
         for (field, value) in fields {
@@ -300,7 +302,8 @@ pub async fn patch_repository(id: i64, patch: Value) -> Result<RepositoryRespons
                     changes.docker_enabled(enabled)
                 }
                 "extra_env" => {
-                    let merged = match merge_extra_env(current_env.clone(), value) {
+                    let base_env = current_env.take().unwrap_or_default();
+                    let merged = match merge_extra_env(base_env, value) {
                         Ok(merged) => merged,
                         Err(err) => return Ok(Err(err)),
                     };
@@ -364,22 +367,22 @@ pub async fn set_repository_enabled(id: i64, enabled: bool) -> Result<Repository
 /// Refuses with `409` while any job is `queued` or `in_progress`. Otherwise the delete cascades to
 /// the repository's finished job history and cache entries; pause instead to keep them.
 pub async fn remove_repository(id: i64) -> Result<(), RepositoryError> {
-    let repository = find_repository(id).await?;
-    let repository_id = repository.id;
-
-    let active_jobs = write_transaction(async |_| {
-        lock_repository_row(repository_id).await?;
+    let active_jobs = write_transaction(async move |_| {
+        lock_repository_row(id).await?;
+        let Some(repository) = Repository::find(id).await? else {
+            return Ok(Err(RepositoryError::NotFound));
+        };
         let active_jobs = WorkflowJob::query()
-            .filter(WorkflowJob::repository_id.eq(repository_id))
+            .filter(WorkflowJob::repository_id.eq(repository.id))
             .filter(WorkflowJob::status.is_in([WorkflowJobStatus::Queued, WorkflowJobStatus::InProgress]))
             .count()
             .await?;
         if active_jobs == 0 {
             repository.delete().await?;
         }
-        Ok(active_jobs)
+        Ok(Ok(active_jobs))
     })
-    .await?;
+    .await??;
 
     if active_jobs > 0 {
         return Err(RepositoryError::Conflict(format!(
@@ -478,10 +481,6 @@ async fn describe(repository: &Repository) -> Result<RepositoryResponse, Reposit
         .map(|installation| installation.external_id())
         .unwrap_or(GitHubInstallationId::new(0));
     Ok(repository_response(repository, github_installation_id))
-}
-
-async fn find_repository(id: i64) -> Result<Repository, RepositoryError> {
-    Repository::find(id).await?.ok_or(RepositoryError::NotFound)
 }
 
 async fn refresh_repository_metadata(

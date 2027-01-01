@@ -59,11 +59,14 @@ impl ServerUrl {
 
     pub fn url_with_query(&self, path: &str, params: &[(&str, String)]) -> Result<String, CliError> {
         let base = self.endpoint(path);
+        if params.is_empty() {
+            return Ok(base);
+        }
         let mut parsed = Url::parse(&base).map_err(|err| CliError::InvalidUrl {
             url: base,
             reason: err.to_string(),
         })?;
-        if !params.is_empty() {
+        {
             let mut pairs = parsed.query_pairs_mut();
             for (key, value) in params {
                 pairs.append_pair(key, value);
@@ -147,7 +150,7 @@ impl CliEnv {
 /// Resolve the Tachyon host URL according to strict precedence:
 /// `--host` > `TACHYON_HOST` > XDG config file (`config.toml`).
 ///
-/// Returns `Ok(None)` when unconfigured so offline commands (`version`, future `repo doctor`) work.
+/// Returns `Ok(None)` when unconfigured so offline commands (`version`, `repo doctor`) work.
 pub fn resolve_host(cli_host: Option<&str>, env: &CliEnv) -> Result<Option<ServerUrl>, CliError> {
     if let Some(raw) = cli_host {
         return ServerUrl::parse(raw).map(Some);

@@ -1,9 +1,9 @@
-import { Head, usePage } from '@inertiajs/react';
+import { Head, router, usePage } from '@inertiajs/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { type CommandAction, useCommandActions } from '@/components/CommandPalette';
 import { CachePruneDialog } from '@/components/host';
-import { MonoChip, StatusBadge, StatusGlyph } from '@/components/tachyon';
+import { buildFallbackSlots, MonoChip, SLOT_LABEL, SLOT_TONE, SlotGlyph, StatusBadge } from '@/components/tachyon';
 import {
     AlertDialog,
     AlertDialogBackdrop,
@@ -30,68 +30,10 @@ import type {
     HostRunnerSlot,
     HostStatusResponse,
     NodeStatus,
-    RunnerSlotState,
-    SemanticTone,
     SharedPageProps,
 } from '@/types';
 
 const POLL_INTERVAL_MS = 5000;
-
-const SLOT_TONE: Record<RunnerSlotState, SemanticTone> = {
-    running: 'ok',
-    provisioning: 'info',
-    cleaning: 'drain',
-    idle: 'muted',
-};
-
-const SLOT_LABEL: Record<RunnerSlotState, string> = {
-    running: 'Running',
-    provisioning: 'Provisioning',
-    cleaning: 'Cleaning',
-    idle: 'Idle',
-};
-
-function SlotGlyph({ state }: { state: RunnerSlotState }) {
-    if (state === 'running') {
-        return (
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0">
-                <path
-                    d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z"
-                    stroke="currentColor"
-                    strokeWidth="1.4"
-                    strokeLinejoin="round"
-                />
-            </svg>
-        );
-    }
-    if (state === 'provisioning') {
-        return <StatusGlyph kind="spinner" size={12} spin />;
-    }
-    if (state === 'cleaning') {
-        return (
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0">
-                <path
-                    d="M11.8 2.2L7.5 6.5M5 6.2L9.8 11M4.2 7.2L2.2 12.2l1.6 1.6 5-2"
-                    stroke="currentColor"
-                    strokeWidth="1.35"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                />
-            </svg>
-        );
-    }
-    return <StatusGlyph kind="dashed-dot" size={12} />;
-}
-
-function buildFallbackSlots(total: number, busy: number): HostRunnerSlot[] {
-    const count = Math.max(0, Math.min(total, 32));
-    return Array.from({ length: count }, (_, idx) => ({
-        id: -(idx + 1),
-        slot_index: idx,
-        name: `slot-${idx}`,
-        state: idx < busy ? 'running' : 'idle',
-    }));
-}
 
 export default function Host() {
     const { nodeStatus: fallbackNode } = usePage<SharedPageProps>().props;
@@ -221,6 +163,7 @@ export default function Host() {
             setHostStatus((prev) => (prev ? { ...prev, node: { ...prev.node, status: response.status } } : prev));
             if (response.changed) {
                 toast.success('Node is now draining — new job admission paused');
+                router.reload({ only: ['nodeStatus'] });
             } else {
                 toast.info('Node is already draining');
             }
@@ -242,6 +185,7 @@ export default function Host() {
             setHostStatus((prev) => (prev ? { ...prev, node: { ...prev.node, status: response.status } } : prev));
             if (response.changed) {
                 toast.success('Node admission resumed — accepting new jobs');
+                router.reload({ only: ['nodeStatus'] });
             } else {
                 toast.info('Node is already accepting jobs');
             }

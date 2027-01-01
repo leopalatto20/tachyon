@@ -220,6 +220,11 @@ impl LeafCertCache {
     fn get(&mut self, host: &str, now: Instant) -> Option<Arc<ServerConfig>> {
         let valid = self.entries.get(host).is_some_and(|entry| entry.expires_at > now);
         if valid {
+            if let Some(pos) = self.order.iter().position(|existing| existing == host)
+                && let Some(key) = self.order.remove(pos)
+            {
+                self.order.push_back(key);
+            }
             return self.entries.get(host).map(|entry| Arc::clone(&entry.server_config));
         }
         if self.entries.remove(host).is_some() {

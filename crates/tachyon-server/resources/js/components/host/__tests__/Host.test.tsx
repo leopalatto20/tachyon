@@ -10,6 +10,7 @@ import type { CachePruneResponse, CacheStatsResponse, HostStatusResponse } from 
 
 vi.mock('@inertiajs/react', () => ({
     Head: ({ title }: { title?: string }) => <title>{title}</title>,
+    router: { reload: vi.fn() },
     usePage: () => ({
         props: {
             nodeStatus: {

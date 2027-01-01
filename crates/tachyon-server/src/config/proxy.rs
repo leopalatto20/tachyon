@@ -9,16 +9,6 @@ use crate::services::proxy::HostAllowlist;
 /// Default directory (relative to `app.base_path`) for persisting Tachyon's local proxy Root CA.
 pub const DEFAULT_PROXY_CA_DIR: &str = "storage/app/proxy-ca";
 
-/// Default comma-separated allowlist of GitHub Actions hostnames subject to TLS interception.
-pub const DEFAULT_PROXY_INTERCEPT_HOSTS: &str =
-    "results-receiver.actions.githubusercontent.com,pipelines*.actions.githubusercontent.com";
-
-/// Default maximum number of minted leaf TLS `ServerConfig`s retained in memory.
-pub const DEFAULT_LEAF_CERT_CACHE_CAPACITY: usize = 256;
-
-/// Default validity window (24 hours) for minted leaf TLS certificates.
-pub const DEFAULT_LEAF_CERT_TTL_SECONDS: u64 = 86_400;
-
 /// Configuration for Tachyon's Container Ingress explicit forward HTTPS proxy and local Root CA.
 #[derive(Clone, Debug, Section)]
 pub struct ProxyConfig {

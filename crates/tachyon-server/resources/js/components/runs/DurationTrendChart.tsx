@@ -101,7 +101,7 @@ export function DurationTrendChart({ runs, p50Ms, p95Ms, onSelectRun }: Duration
             </div>
 
             <svg
-                role="img"
+                role={onSelectRun ? 'group' : 'img'}
                 aria-label={`Duration trend across ${points.length} completed runs${p50Ms !== null ? `, P50 ${formatDurationMs(p50Ms)}` : ''}`}
                 viewBox={`0 0 ${VIEWBOX_WIDTH} ${VIEWBOX_HEIGHT}`}
                 preserveAspectRatio="none"

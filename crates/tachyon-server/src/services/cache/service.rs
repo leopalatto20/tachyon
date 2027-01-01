@@ -256,6 +256,7 @@ impl CacheService {
                             hit_count: 0_i64,
                             last_accessed_at: None,
                             expires_at: None,
+                            created_at: laravel::now(),
                         })
                         .await?;
                         return Ok(Some((row.id, fresh_path, Some(old_path))));
@@ -381,12 +382,29 @@ impl CacheService {
         entry: CacheEntry,
         expected_size: Option<u64>,
     ) -> Result<FinalizeResult, CacheServiceError> {
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum FinalizeTransition {
+            Committed,
+            AlreadyCommitted,
+            NotPending,
+        }
+
+        if let Some(expected) = expected_size
+            && expected > 0
+            && let Some(staged_size) = self.storage.staged_blob_size(&entry.storage_path).await?
+            && staged_size != expected
+        {
+            return Err(CacheServiceError::SizeMismatch {
+                expected,
+                actual: staged_size,
+            });
+        }
+
         let actual_size = self.storage.commit_staged_blob(&entry.storage_path).await?;
         if let Some(expected) = expected_size
             && expected > 0
             && expected != actual_size
         {
-            let _ = self.storage.remove_blob(&entry.storage_path).await;
             return Err(CacheServiceError::SizeMismatch {
                 expected,
                 actual: actual_size,
@@ -396,14 +414,17 @@ impl CacheService {
         let size_i64 = i64::try_from(actual_size).unwrap_or(i64::MAX);
         let entry_id = entry.id;
 
-        let committed = self
+        let transition = self
             .run_scoped(async || {
                 write_transaction(async move |_| {
                     let Some(mut row) = CacheEntry::find(entry_id).await? else {
-                        return Ok(false);
+                        return Ok(FinalizeTransition::NotPending);
                     };
+                    if row.status == CacheEntryStatus::Committed {
+                        return Ok(FinalizeTransition::AlreadyCommitted);
+                    }
                     if row.status != CacheEntryStatus::Pending {
-                        return Ok(false);
+                        return Ok(FinalizeTransition::NotPending);
                     }
                     update!(row {
                         size_bytes: size_i64,
@@ -411,21 +432,23 @@ impl CacheService {
                         last_accessed_at: Some(laravel::now()),
                     })
                     .await?;
-                    Ok(true)
+                    Ok(FinalizeTransition::Committed)
                 })
                 .await
             })
             .await?;
 
-        if !committed {
-            let _ = self.storage.remove_blob(&entry.storage_path).await;
-            return Err(CacheServiceError::EntryNotPending(entry_id));
+        match transition {
+            FinalizeTransition::Committed => Ok(FinalizeResult {
+                entry_id,
+                size_bytes: actual_size,
+            }),
+            FinalizeTransition::AlreadyCommitted => Err(CacheServiceError::EntryNotPending(entry_id)),
+            FinalizeTransition::NotPending => {
+                let _ = self.storage.remove_blob(&entry.storage_path).await;
+                Err(CacheServiceError::EntryNotPending(entry_id))
+            }
         }
-
-        Ok(FinalizeResult {
-            entry_id,
-            size_bytes: actual_size,
-        })
     }
 
     /// Look up a committed cache entry for `repository_id` and `cache_version`:
@@ -796,6 +819,29 @@ impl CacheService {
     }
 
     async fn sweep_orphans_on_disk(&self) -> Result<(u64, u64), CacheServiceError> {
+        // Scan disk candidates BEFORE querying active DB rows. Because `reserve_entry` commits the
+        // DB row before any staging or blob file can be created, any file visible during `read_dir`
+        // that belongs to a live upload is guaranteed to appear in the subsequent DB query.
+        let mut blob_candidates: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(mut entries) = fs::read_dir(self.storage.blobs_dir()).await {
+            while let Ok(Some(item)) = entries.next_entry().await {
+                let name = item.file_name().to_string_lossy().into_owned();
+                blob_candidates.push((name, item.path()));
+            }
+        }
+
+        let mut staging_candidates: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(mut entries) = fs::read_dir(self.storage.staging_dir()).await {
+            while let Ok(Some(item)) = entries.next_entry().await {
+                let name = item.file_name().to_string_lossy().into_owned();
+                staging_candidates.push((name, item.path()));
+            }
+        }
+
+        if blob_candidates.is_empty() && staging_candidates.is_empty() {
+            return Ok((0, 0));
+        }
+
         let active_rows = self
             .run_scoped(async || {
                 CacheEntry::query()
@@ -825,24 +871,16 @@ impl CacheService {
         }
 
         let mut orphan_files_removed: u64 = 0;
-        if let Ok(mut entries) = fs::read_dir(self.storage.blobs_dir()).await {
-            while let Ok(Some(item)) = entries.next_entry().await {
-                let path = item.path();
-                let name = item.file_name().to_string_lossy().into_owned();
-                if !referenced_blob_names.contains(&name) && remove_path_best_effort(&path).await {
-                    orphan_files_removed = orphan_files_removed.saturating_add(1);
-                }
+        for (name, path) in blob_candidates {
+            if !referenced_blob_names.contains(&name) && remove_path_best_effort(&path).await {
+                orphan_files_removed = orphan_files_removed.saturating_add(1);
             }
         }
 
         let mut orphan_dirs_removed: u64 = 0;
-        if let Ok(mut entries) = fs::read_dir(self.storage.staging_dir()).await {
-            while let Ok(Some(item)) = entries.next_entry().await {
-                let path = item.path();
-                let name = item.file_name().to_string_lossy().into_owned();
-                if !referenced_staging_stems.contains(&name) && remove_path_best_effort(&path).await {
-                    orphan_dirs_removed = orphan_dirs_removed.saturating_add(1);
-                }
+        for (name, path) in staging_candidates {
+            if !referenced_staging_stems.contains(&name) && remove_path_best_effort(&path).await {
+                orphan_dirs_removed = orphan_dirs_removed.saturating_add(1);
             }
         }
 

@@ -4,7 +4,7 @@ pub mod service;
 pub mod storage;
 pub mod wiretap;
 
-pub use hub::{DEFAULT_JOB_LOG_HUB_CAPACITY, JobLogHub, JobLogHubItem};
+pub use hub::{DEFAULT_JOB_LOG_HUB_CAPACITY, JobLogHub, JobLogHubItem, JobLogSubscription};
 pub use masker::{REDACTION_MASK, SecretMasker};
 pub use service::{LogService, STEP_ERROR_TAIL_CAPACITY};
 pub use storage::{

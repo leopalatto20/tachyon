@@ -25,15 +25,6 @@ impl From<ConfiguredVia> for GithubAppConfiguredVia {
     }
 }
 
-impl From<GithubAppConfiguredVia> for ConfiguredVia {
-    fn from(value: GithubAppConfiguredVia) -> Self {
-        match value {
-            GithubAppConfiguredVia::Manual => Self::Manual,
-            GithubAppConfiguredVia::Manifest => Self::Manifest,
-        }
-    }
-}
-
 #[model]
 pub struct GithubApp {
     pub id: i64,

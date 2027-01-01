@@ -49,6 +49,7 @@ type StatusFilter = 'all' | RunStatus;
 type ConclusionFilter = 'all' | 'success' | 'failure' | 'cancelled' | 'timed_out';
 
 const PAGE_LIMIT = 50;
+const FILTER_DEBOUNCE_MS = 250;
 
 const CONCLUSION_OPTIONS: ReadonlyArray<{ value: ConclusionFilter; label: string }> = [
     { value: 'all', label: 'All conclusions' },
@@ -156,6 +157,24 @@ export default function Runs() {
         return () => controller.abort();
     }, [reloadToken]);
 
+    const [debouncedBranch, setDebouncedBranch] = useState(branchFilter);
+    const [debouncedSha, setDebouncedSha] = useState(shaFilter);
+
+    useEffect(() => {
+        const trimmedBranch = branchFilter.trim();
+        const trimmedSha = shaFilter.trim();
+        if (trimmedBranch === '' && trimmedSha === '') {
+            setDebouncedBranch('');
+            setDebouncedSha('');
+            return;
+        }
+        const timer = window.setTimeout(() => {
+            setDebouncedBranch(trimmedBranch);
+            setDebouncedSha(trimmedSha);
+        }, FILTER_DEBOUNCE_MS);
+        return () => window.clearTimeout(timer);
+    }, [branchFilter, shaFilter]);
+
     const loadMoreControllerRef = useRef<AbortController | null>(null);
 
     // Load runs whenever server-side filters or reloadToken change
@@ -168,13 +187,10 @@ export default function Runs() {
         setLoading(true);
         setError(null);
 
-        const trimmedBranch = branchFilter.trim();
-        const trimmedSha = shaFilter.trim();
-
         void fetchRuns({
             repo: repoFilter !== 'all' ? repoFilter : undefined,
-            branch: trimmedBranch || undefined,
-            sha: trimmedSha || undefined,
+            branch: debouncedBranch || undefined,
+            sha: debouncedSha || undefined,
             limit: PAGE_LIMIT,
             signal: controller.signal,
         })
@@ -196,7 +212,7 @@ export default function Runs() {
             loadMoreControllerRef.current?.abort();
             loadMoreControllerRef.current = null;
         };
-    }, [repoFilter, branchFilter, shaFilter, reloadToken]);
+    }, [repoFilter, debouncedBranch, debouncedSha, reloadToken]);
 
     const handleRefresh = useCallback(() => {
         setNowMs(Date.now());

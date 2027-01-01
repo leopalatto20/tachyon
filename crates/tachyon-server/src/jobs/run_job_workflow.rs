@@ -532,6 +532,15 @@ async fn execute_leased_job(
         Ok(Some(_)) => {}
     }
 
+    if job_cancel.is_cancelled() || runtime.job_shutdown_token().is_cancelled() {
+        return ExecutionOutcome {
+            status: WorkflowJobStatus::Cancelled,
+            conclusion: WorkflowJobConclusion::Cancelled,
+            reason: Some("cancelled before JIT runner minting".to_owned()),
+            non_retryable_error: None,
+        };
+    }
+
     let effective_cancel = CancellationToken::new();
     let _cancel_bridge = spawn_cancellation_bridge(
         leased.job.id,
@@ -541,15 +550,6 @@ async fn execute_leased_job(
         !runtime.is_embedded_daemon(),
         runner_config.standalone_cancel_poll_interval(),
     );
-
-    if effective_cancel.is_cancelled() {
-        return ExecutionOutcome {
-            status: WorkflowJobStatus::Cancelled,
-            conclusion: WorkflowJobConclusion::Cancelled,
-            reason: Some("cancelled before JIT runner minting".to_owned()),
-            non_retryable_error: None,
-        };
-    }
 
     let timeout = effective_job_timeout(&leased.repository, runner_config);
     let deadline = tokio::time::Instant::now() + timeout;

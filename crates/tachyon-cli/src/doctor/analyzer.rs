@@ -2,7 +2,7 @@ use saphyr_parser::{Event, Marker, Parser, ScalarStyle, ScanError, Span};
 use tachyon_shared::doctor::{
     DiagnosticCode, DiagnosticSeverity, FixApplicability, SourceSpan, SuggestedFix, TextEdit, WorkflowDiagnostic,
 };
-use tachyon_shared::{canonical_label, labels_satisfied};
+use tachyon_shared::labels_satisfied;
 
 /// Resolved target runner capabilities for classifying workflow jobs.
 #[derive(Debug, Clone)]
@@ -80,8 +80,7 @@ pub fn normalize_os(raw: &str) -> Option<&'static str> {
 #[must_use]
 pub fn infer_os_from_labels(labels: &[String]) -> Option<String> {
     for label in labels {
-        let canonical = canonical_label(label);
-        if let Some(os) = normalize_os(&canonical) {
+        if let Some(os) = normalize_os(label) {
             return Some(os.to_owned());
         }
     }
@@ -1016,11 +1015,18 @@ fn parse_runs_on_value(
 ) -> Option<ParsedRunsOn> {
     let (event, span) = cursor.next()?;
     match event {
-        Event::Scalar(val, style, _, _) => Some(ParsedRunsOn::Scalar {
-            value: val.as_ref().to_owned(),
-            quote: QuotePreference::from_scalar_style(*style),
-            span: char_offsets.to_scalar_span(source, *span, *style),
-        }),
+        Event::Scalar(val, style, anchor_id, _) => {
+            if *anchor_id != 0 {
+                return Some(ParsedRunsOn::Alias {
+                    span: char_offsets.to_source_span(source, *span),
+                });
+            }
+            Some(ParsedRunsOn::Scalar {
+                value: val.as_ref().to_owned(),
+                quote: QuotePreference::from_scalar_style(*style),
+                span: char_offsets.to_scalar_span(source, *span, *style),
+            })
+        }
         Event::Alias(_) => Some(ParsedRunsOn::Alias {
             span: char_offsets.to_source_span(source, *span),
         }),
@@ -1044,13 +1050,13 @@ fn parse_runs_on_value(
                 span: char_offsets.to_source_span(source, full_span),
             })
         }
-        Event::SequenceStart(_, _) => {
+        Event::SequenceStart(anchor_id, _) => {
             let seq_start_marker = span.start;
             let seq_start_byte = char_offsets.byte_offset(seq_start_marker.index()).min(source.len());
             let is_flow = source.get(seq_start_byte..).is_some_and(|s| s.starts_with('['));
 
             let mut items = Vec::new();
-            let mut has_alias = false;
+            let mut has_alias = *anchor_id != 0;
             let mut has_non_scalar = false;
             let mut seq_end_marker = span.end;
 
@@ -1061,7 +1067,10 @@ fn parse_runs_on_value(
                     break;
                 }
                 match ev {
-                    Event::Scalar(val, style, _, _) => {
+                    Event::Scalar(val, style, item_anchor_id, _) => {
+                        if *item_anchor_id != 0 {
+                            has_alias = true;
+                        }
                         let item_span = char_offsets.to_scalar_span(source, *ev_span, *style);
                         items.push(SequenceItem {
                             value: val.as_ref().to_owned(),

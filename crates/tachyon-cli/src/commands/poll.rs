@@ -55,7 +55,9 @@ pub async fn run(
     style: OutputStyle,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
-    let deadline = Instant::now() + Duration::from_secs(args.wait);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(args.wait))
+        .ok_or_else(|| CliError::Usage("`--wait` duration is too large".to_owned()))?;
     let mut cursor = args.since.max(0);
     let mut all_events: Vec<PollEvent> = Vec::new();
 

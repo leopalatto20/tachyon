@@ -17,7 +17,7 @@ use crate::actions::job_events::conclusion_label;
 use crate::http::api::ApiError;
 use crate::models::{WorkflowJob, WorkflowJobStatus};
 use crate::services::LogService;
-use crate::services::logs::{JobLogHubItem, LogReadQuery, LogStorageError};
+use crate::services::logs::{JobLogHubItem, JobLogSubscription, LogReadQuery, LogStorageError};
 
 const SSE_CHANNEL_BUFFER: usize = 128;
 const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -84,15 +84,16 @@ pub async fn show(
         return Err(JobLogsHttpError::NotFound(job_id));
     };
 
-    let response = logs.read_logs(
-        job_id,
-        LogReadQuery {
-            step: filters.step,
-            failed_only: filters.failed_only,
-            tail: filters.tail,
-            after_seq: filters.after_seq,
-        },
-    )?;
+    let logs_service = (*logs).clone();
+    let query = LogReadQuery {
+        step: filters.step,
+        failed_only: filters.failed_only,
+        tail: filters.tail,
+        after_seq: filters.after_seq,
+    };
+    let response = tokio::task::spawn_blocking(move || logs_service.read_logs(job_id, query))
+        .await
+        .map_err(|err| JobLogsHttpError::Database(format!("log reader task failed: {err}")))??;
 
     Ok(Json(response))
 }
@@ -163,7 +164,7 @@ struct SseStreamContext {
     initial_status: String,
     initial_conclusion: Option<String>,
     logs: LogService,
-    live_rx: Option<broadcast::Receiver<JobLogHubItem>>,
+    live_rx: Option<JobLogSubscription>,
     tx: mpsc::Sender<Result<Event, Infallible>>,
 }
 
@@ -203,7 +204,12 @@ async fn drive_sse_stream(ctx: SseStreamContext) {
 
     // Phase 2: Watch live hub items, deduplicating against `cursor` and re-syncing NVMe on lag.
     loop {
-        match rx.recv().await {
+        let item = tokio::select! {
+            biased;
+            () = tx.closed() => return,
+            item = rx.recv() => item,
+        };
+        match item {
             Ok(JobLogHubItem::Line(line)) => {
                 if line.seq <= cursor {
                     continue;
@@ -265,10 +271,16 @@ async fn replay_from_nvme(
     cursor: &mut u64,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> bool {
-    let lines = match logs.read_logs_after_seq(job_id, *cursor) {
-        Ok(lines) => lines,
-        Err(err) => {
+    let logs_service = logs.clone();
+    let after_seq = *cursor;
+    let lines = match tokio::task::spawn_blocking(move || logs_service.read_logs_after_seq(job_id, after_seq)).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(err)) => {
             tracing::warn!(job_id, error = %err, "failed to replay NVMe logs during SSE catch-up");
+            return true;
+        }
+        Err(err) => {
+            tracing::warn!(job_id, error = %err, "log replay task failed during SSE catch-up");
             return true;
         }
     };
@@ -304,7 +316,10 @@ async fn send_complete_event(tx: &mpsc::Sender<Result<Event, Infallible>>, compl
 }
 
 fn parse_last_event_id(headers: &HeaderMap, query_fallback: Option<u64>) -> Result<u64, JobLogsHttpError> {
-    if let Some(raw) = headers.get("last-event-id").and_then(|v| v.to_str().ok()) {
+    if let Some(value) = headers.get("last-event-id") {
+        let raw = value
+            .to_str()
+            .map_err(|_| JobLogsHttpError::InvalidLastEventId("<non-utf8>".to_owned()))?;
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return trimmed

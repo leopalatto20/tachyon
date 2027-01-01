@@ -73,34 +73,6 @@ function matchesShortcut(event: KeyboardEvent, shortcut: GlobalShortcut): boolea
     return event.key.toLowerCase() === shortcut.key.toLowerCase();
 }
 
-export function registerGlobalShortcuts(
-    shortcuts: readonly GlobalShortcut[],
-    target: Window | Document | null = typeof window !== 'undefined' ? window : null,
-): () => void {
-    if (!target) {
-        return () => {};
-    }
-
-    const listener = (rawEvent: Event) => {
-        const event = rawEvent as KeyboardEvent;
-        for (const shortcut of shortcuts) {
-            if (!matchesShortcut(event, shortcut)) {
-                continue;
-            }
-            if (shortcut.preventDefault !== false) {
-                event.preventDefault();
-            }
-            shortcut.handler(event);
-            return;
-        }
-    };
-
-    target.addEventListener('keydown', listener);
-    return () => {
-        target.removeEventListener('keydown', listener);
-    };
-}
-
 export function useGlobalShortcuts(shortcuts: readonly GlobalShortcut[]): void {
     const shortcutsRef = useRef(shortcuts);
     shortcutsRef.current = shortcuts;
@@ -285,6 +257,9 @@ export function useRovingFocus<Key extends string = string>(
     useEffect(() => {
         return () => {
             instance.destroy();
+            if (instanceRef.current === instance) {
+                instanceRef.current = null;
+            }
         };
     }, [instance]);
 

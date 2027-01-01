@@ -238,6 +238,19 @@ impl CacheStorage {
         Ok(written)
     }
 
+    /// Return the current byte length of the staged upload file if one exists.
+    pub async fn staged_blob_size(&self, storage_path: &str) -> Result<Option<u64>, CacheStorageError> {
+        let dir = self.resolve_staging_dir(storage_path)?;
+        for path in [dir.join("assembled.part"), dir.join("single.part"), dir.join("v1.part")] {
+            if let Ok(meta) = fs::metadata(&path).await
+                && meta.is_file()
+            {
+                return Ok(Some(meta.len()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Fsync the staged blob (`assembled.part`, `single.part`, or `v1.part`) and atomically `rename`
     /// it into `<blobs>/<uuid>.blob`, then remove the staging directory.
     ///

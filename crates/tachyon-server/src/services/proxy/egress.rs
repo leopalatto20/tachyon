@@ -289,16 +289,30 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return false;
     }
     let segments = ip.segments();
-    // Unique local addresses (fc00::/7)
-    if (segments[0] & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // Link-local unicast (fe80::/10)
-    if (segments[0] & 0xffc0) == 0xfe80 {
+    // Fail closed: only allow IANA Global Unicast (2000::/3).
+    // This automatically excludes ULA (fc00::/7), link-local (fe80::/10), deprecated site-local
+    // (fec0::/10), NAT64 (64:ff9b::/96, 64:ff9b:1::/48), IPv4-compatible (::/96), and discard (100::/64).
+    if (segments[0] & 0xe000) != 0x2000 {
         return false;
     }
     // Documentation (2001:db8::/32)
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return false;
+    }
+    // Teredo tunneling (2001::/32)
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return false;
+    }
+    // Benchmarking (2001:2::/48)
+    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+        return false;
+    }
+    // ORCHID / ORCHIDv2 (2001:10::/28, 2001:20::/28)
+    if segments[0] == 0x2001 && ((segments[1] & 0xfff0) == 0x0010 || (segments[1] & 0xfff0) == 0x0020) {
+        return false;
+    }
+    // 6to4 (2002::/16 — can embed private IPv4 addresses)
+    if segments[0] == 0x2002 {
         return false;
     }
     true
@@ -364,6 +378,14 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "::127.0.0.1",
+            "2002:7f00:0001::1",
+            "2001::1",
+            "fec0::1",
+            "100::1",
+            "2001:db8::1",
         ];
         for raw in denied {
             let ip: IpAddr = raw.parse().expect("valid ip");

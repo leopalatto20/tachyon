@@ -9,20 +9,8 @@ use crate::support::trim_non_empty;
 /// Default directory (relative to `app.base_path`) for local NVMe cache blobs and staging files.
 pub const DEFAULT_CACHE_DIR: &str = "storage/app/caches";
 
-/// Default maximum total committed cache size on disk (10 GiB).
-pub const DEFAULT_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-
 /// Default low-water eviction target ratio (85% of `CACHE_MAX_BYTES`).
 pub const DEFAULT_CACHE_EVICTION_TARGET_RATIO: f64 = 0.85;
-
-/// Default TTL (in seconds) for uncommitted `pending` cache uploads before expiration (2 hours).
-pub const DEFAULT_CACHE_UNCOMMITTED_TTL_SECONDS: u64 = 7_200;
-
-/// Default interval (in seconds) between periodic LRU eviction and orphan-sweep passes (15 minutes).
-pub const DEFAULT_CACHE_EVICTOR_INTERVAL_SECONDS: u64 = 900;
-
-/// Default TTL (in seconds) for HMAC-signed single-entry blob capability URLs (1 hour).
-pub const DEFAULT_CACHE_CAPABILITY_URL_TTL_SECONDS: u64 = 3_600;
 
 /// Default access-time / hit-count coalescing flush interval in milliseconds.
 pub const DEFAULT_CACHE_HIT_FLUSH_INTERVAL_MS: u64 = 2_000;

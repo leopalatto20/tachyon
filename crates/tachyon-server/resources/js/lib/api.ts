@@ -34,6 +34,23 @@ export class ApiClientError extends Error {
     }
 }
 
+async function throwApiError(response: Response): Promise<never> {
+    let message = `Request failed with status ${response.status}`;
+    let code: string | undefined;
+    let details: string | undefined;
+    try {
+        const payload = (await response.json()) as Partial<ApiErrorResponse>;
+        if (payload.message) {
+            message = payload.message;
+            code = payload.code;
+            details = payload.details;
+        }
+    } catch {
+        // Keep default status message when body is not JSON.
+    }
+    throw new ApiClientError(message, response.status, code, details);
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     const headers = new Headers(init?.headers);
     if (!headers.has('Accept')) {
@@ -49,20 +66,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     });
 
     if (!response.ok) {
-        let message = `Request failed with status ${response.status}`;
-        let code: string | undefined;
-        let details: string | undefined;
-        try {
-            const payload = (await response.json()) as Partial<ApiErrorResponse>;
-            if (payload.message) {
-                message = payload.message;
-                code = payload.code;
-                details = payload.details;
-            }
-        } catch {
-            // Keep default status message when body is not JSON.
-        }
-        throw new ApiClientError(message, response.status, code, details);
+        await throwApiError(response);
     }
 
     return (await response.json()) as T;
@@ -80,20 +84,7 @@ async function requestEmpty(url: string, init?: RequestInit): Promise<void> {
     });
 
     if (!response.ok) {
-        let message = `Request failed with status ${response.status}`;
-        let code: string | undefined;
-        let details: string | undefined;
-        try {
-            const payload = (await response.json()) as Partial<ApiErrorResponse>;
-            if (payload.message) {
-                message = payload.message;
-                code = payload.code;
-                details = payload.details;
-            }
-        } catch {
-            // Keep default status message when body is not JSON.
-        }
-        throw new ApiClientError(message, response.status, code, details);
+        await throwApiError(response);
     }
 }
 
